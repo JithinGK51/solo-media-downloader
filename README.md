@@ -2,6 +2,8 @@
 
 An S-Rank premium media downloader, analyzer, and local playback vault. Custom-tailored with a **Solo Leveling / Shadow Monarch Aura** dark aesthetic, this project provides high-performance download queuing and offline media organization.
 
+Developed with pride by **[Jithingk51](https://github.com/JithinGK51)**.
+
 **Last Updated:** July 3, 2026
 
 ---
@@ -25,43 +27,77 @@ graph TD
 
 ---
 
-## ⚡ How It Works Under the Hood
+## 🛡️ Repository Exclusions & Dynamic Bootstrapping
 
-### 1. S-Rank Tool Bootstrapping (Autonomous Dependency Chamber)
-When the Python backend starts (`main.py`):
-1. **Pip Setup**: It checks if required Python packages (`fastapi`, `uvicorn`, `yt-dlp`, `aiofiles`, etc.) are installed. If any are missing, it triggers pip auto-installation autonomously.
-2. **FFmpeg Setup**: It checks for system-wide `ffmpeg`. If missing, it automatically downloads the appropriate platform binary (zipped for Windows, tarball for Linux), extracts it into a local `ffmpeg/` directory, grants execution rights, and registers it to the system environment path.
+To keep the repository lightweight and cross-platform, several folders are excluded from Git via `.gitignore`. The system is designed to **autonomously bootstrap** these dependencies upon running the backend for the first time:
 
-### 2. URL Metadata Analysis
-Users enter media URLs (e.g. YouTube, TikTok, Instagram, Facebook) in the mobile client.
-- The request hits `/api/analyze`.
-- The backend utilizes `yt-dlp` to extract titles, durations, authors, stream URLs, high-res thumbnails, and available resolutions/bitrates.
-- This information is returned in seconds without downloading the media payload yet.
+### 1. Why certain folders are not in this Git repo:
+* **`backend/.venv/` (Python Virtual Environment)**: Contains local installations of libraries (FastAPI, uvicorn, etc.) built specifically for the host OS. These are resolved dynamically from `requirements.txt`.
+* **`backend/ffmpeg/` (FFmpeg Binaries)**: These are heavy (80MB+) binaries. Committing them would slow down Git operations. The backend handles this dynamically.
+* **`backend/logs/` & `backend/data/`**: These folders contain runtime logs and local databases (like user history and downloads lists). We track the folder structures using empty `.gitkeep` files, but ignore the actual log/json data to protect user privacy.
 
-### 3. Task Queue & Worker Threads
-Once a download type (Video or Audio) and quality setting are selected:
-- A new download task is generated with a unique UUID.
-- The task is pushed to the `QueueService` worker thread pool.
-- Concurrent workers process tasks, downloading streams with `yt-dlp` and muxing/transcoding them using `ffmpeg` to match requested options (e.g., extracting audio to standard 128kbps or studio-grade 320kbps MP3s; or downloading up to 4K Ultra HD MP4 videos).
+### 2. How the system bootstraps from scratch:
+When you run the backend server (`python main.py`):
+1. **Dependency Extraction**: The script scans `requirements.txt` and automatically installs missing Python packages using `pip`.
+2. **FFmpeg S-Rank Extraction**:
+   * It checks if `ffmpeg` is installed in the system PATH.
+   * If missing, it checks for a local `ffmpeg/` folder.
+   * If that is also missing, it **autonomously downloads** the correct binary for your OS:
+     * **Windows**: Latest release from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) (ZIP).
+     * **Linux/Mac**: Static builds from [John Van Sickle](https://johnvansickle.com/ffmpeg/) (tar.xz).
+   * It extracts the archive, marks the binaries as executable (on Linux/Mac), and registers the path directly into the server's environment `PATH` at runtime.
 
-### 4. WebSocket Progress Synchronization
-- The mobile app establishes a persistent WebSocket connection to `/api/ws`.
-- The backend stream broadcasts live stats (download speed, ETA, percent progress, completed sizes, error logs).
-- The Flutter application listens to this stream, allowing the UI to show smooth, live progress indicators for active downloads.
+---
 
-### 5. Offline Media Vault & Playback
-- Downloaded media files can be streamed/copied to the local device.
-- The app features a custom built-in **Video Player** and **Audio Player** with full background playback capability using `just_audio_background`.
-- Users can manage, play, delete, and view metadata for all downloaded files offline.
+## 🚀 How to Setup From Scratch
+
+Follow these steps to set up and run the project on your machine:
+
+### Prerequisites
+* **Python 3.10+** (Ensure it is added to your system PATH)
+* **Flutter SDK** (v3.11.5 or newer)
+* An Android emulator, iOS simulator, or physical debugging device.
+
+---
+
+### Step 1: Clone the Repository
+```bash
+git clone https://github.com/JithinGK51/solo-media-downloader.git
+cd solo-media-downloader
+```
+
+### Step 2: Launch the Backend (Automatic Setup)
+1. Navigate to the backend directory:
+   ```bash
+   cd backend
+   ```
+2. Run the main file. **Do not create virtual environments manually; the script will bootstrap everything**:
+   ```bash
+   python main.py
+   ```
+3. The server will start at `http://localhost:8000`. You can verify it is running by checking the API documentation in your browser at `http://localhost:8000/docs`.
+
+### Step 3: Run the Flutter Frontend
+1. Open a new terminal in the project root directory (`solo-media-downloader`).
+2. Fetch Flutter packages:
+   ```bash
+   flutter pub get
+   ```
+3. Connect your device or start an emulator.
+4. Run the application:
+   ```bash
+   flutter run
+   ```
+   *(Note: The app will automatically connect to your local backend on `http://10.0.2.2:8000` for Android emulators or `http://localhost:8000` for desktop/iOS runtimes).*
 
 ---
 
 ## 📂 Project Structure
 
 ```text
-dungen/
+solo-media-downloader/
 ├── lib/                             # FLUTTER FRONTEND
-│   ├── main.dart                    # App Entry Point & Player Initializers
+│   ├── main.dart                    # App Entry Point & Playback Initializers
 │   ├── screens/                     # App Screens
 │   │   ├── dashboard_screen.dart    # Link analyzer, active download list & visual HUD
 │   │   ├── media_vault_screen.dart  # Offline storage files explorer
@@ -91,42 +127,6 @@ dungen/
 │   └── data/                        # Active task states & configuration persistence
 └── pubspec.yaml                     # Flutter Project Configuration & Packages
 ```
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-- **Frontend**: Flutter SDK (v3.11.5 or newer)
-- **Backend**: Python 3.10+ and `pip`
-
----
-
-### Setup Backend
-
-1. Navigate to the backend directory:
-   ```bash
-   cd backend
-   ```
-2. Run the main server application. The server will auto-install dependencies and download FFmpeg if not present:
-   ```bash
-   python main.py
-   ```
-3. The server will start on `http://localhost:8000`. You can inspect the API swagger docs at `http://localhost:8000/docs`.
-
----
-
-### Setup Frontend
-
-1. Ensure the backend is running and you have configured the base API URL in the mobile settings screen or in the API service.
-2. In the project root, get Flutter packages:
-   ```bash
-   flutter pub get
-   ```
-3. Launch your emulator or connect a physical device, then run:
-   ```bash
-   flutter run
-   ```
 
 ---
 

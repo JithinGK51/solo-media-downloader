@@ -1,10 +1,12 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:dungen/services/api_service.dart';
 import 'package:dungen/screens/media_vault_screen.dart';
 import 'package:dungen/screens/favorites_screen.dart';
@@ -34,10 +36,49 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
   late AnimationController _shockwaveController;
   late AnimationController _rotationController;
 
+  String? _publicDownloadDirPath;
+
+  Future<void> _initPreferences() async {
+    final docDir = await getApplicationDocumentsDirectory();
+    String pubPath;
+    if (Platform.isAndroid) {
+      final dir = Directory('/storage/emulated/0/Download/dungen');
+      try {
+        if (!dir.existsSync()) {
+          dir.createSync(recursive: true);
+        }
+        pubPath = dir.path;
+      } catch (e) {
+        debugPrint('Error creating public download directory: $e');
+        pubPath = '${docDir.path}/dungen';
+      }
+    } else {
+      pubPath = '${docDir.path}/dungen';
+    }
+    _publicDownloadDirPath = pubPath;
+  }
+
+  Future<String> _getLocalPath(String type, String fileName) async {
+    if (_publicDownloadDirPath == null) {
+      await _initPreferences();
+    }
+    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    return '$baseDir/downloads/$type/$fileName';
+  }
+
+  Future<String> _getLocalThumbnailPath(String taskId) async {
+    if (_publicDownloadDirPath == null) {
+      await _initPreferences();
+    }
+    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    return '$baseDir/downloads/thumbnails/$taskId.jpg';
+  }
+
   @override
   void initState() {
     super.initState();
     _api.setBaseUrl(_api.getDefaultBaseUrl());
+    _initPreferences();
 
     // Pulse animation controller for the shockwave ripples
     _shockwaveController = AnimationController(
@@ -321,6 +362,41 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
 
   Future<void> _deleteTask(String taskId) async {
     try {
+      final task = _tasks.firstWhere(
+        (t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId,
+        orElse: () => null,
+      );
+
+      if (task != null) {
+        final filePath = task['file_path']?.toString() ?? '';
+        final type = task['type']?.toString() ?? 'video';
+        final fileName = filePath.split('/').last.split('\\').last;
+        
+        if (fileName.isNotEmpty) {
+          final localPath = await _getLocalPath(type, fileName);
+          final file = File(localPath);
+          if (file.existsSync()) {
+            try {
+              file.deleteSync();
+              debugPrint('Local file deleted: $localPath');
+            } catch (err) {
+              debugPrint('Failed to delete local file: $err');
+            }
+          }
+        }
+
+        final localThumbPath = await _getLocalThumbnailPath(taskId);
+        final thumbFile = File(localThumbPath);
+        if (thumbFile.existsSync()) {
+          try {
+            thumbFile.deleteSync();
+            debugPrint('Local thumbnail deleted: $localThumbPath');
+          } catch (err) {
+            debugPrint('Failed to delete local thumbnail: $err');
+          }
+        }
+      }
+
       await _api.deleteTask(taskId);
       _showSystemMessage('SHADOW CLEANSING: Core deleted successfully.');
       _startTasksListener();

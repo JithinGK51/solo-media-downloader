@@ -22,13 +22,14 @@ class ApiService {
 
   // Get default backend URL
   String getDefaultBaseUrl() {
-    return 'http://10.0.2.2:8000';
+    return 'https://outflank-barricade-platypus.ngrok-free.dev/';
   }
 
   String get _wsUrl {
     final uri = Uri.parse(_apiBaseUrl.isEmpty ? getDefaultBaseUrl() : _apiBaseUrl);
     final scheme = uri.scheme == 'https' ? 'wss' : 'ws';
-    return '$scheme://${uri.host}:${uri.port}/api/ws';
+    final portStr = uri.hasPort ? ':${uri.port}' : '';
+    return '$scheme://${uri.host}$portStr/api/ws';
   }
 
   String get _httpUrl => _apiBaseUrl.isEmpty ? getDefaultBaseUrl() : _apiBaseUrl;
@@ -154,6 +155,43 @@ class ApiService {
     } catch (_) {
       return false;
     }
+  }
+
+  // Download file from backend to device with progress reporting
+  Future<File> downloadFile(String url, String localPath, {Function(double)? onProgress}) async {
+    final uri = Uri.parse(url);
+    final request = await _httpClient.getUrl(uri);
+    request.headers.add('ngrok-skip-browser-warning', '1');
+    final response = await request.close();
+    
+    if (response.statusCode != 200) {
+      throw HttpException('Failed to download file: Server returned ${response.statusCode}');
+    }
+    
+    final file = File(localPath);
+    final parent = file.parent;
+    if (!parent.existsSync()) {
+      parent.createSync(recursive: true);
+    }
+    
+    final sink = file.openWrite(mode: FileMode.write);
+    final int contentLength = response.contentLength;
+    int downloaded = 0;
+    
+    try {
+      await for (var chunk in response) {
+        sink.add(chunk);
+        downloaded += chunk.length;
+        if (contentLength > 0 && onProgress != null) {
+          onProgress(downloaded / contentLength);
+        }
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+    
+    return file;
   }
 
   // 8. Stream tasks updates via WebSocket

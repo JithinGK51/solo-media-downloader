@@ -77,6 +77,16 @@ class DownloadService:
             "quiet": True,
             "noprogress": True,
             "no_warnings": True,
+            "cookiesfrombrowser": (StorageService.get_available_browser(),),
+            "source_address": "0.0.0.0",
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            },
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "ios"]
+                }
+            }
         }
 
         if download_type == "audio":
@@ -88,7 +98,7 @@ class DownloadService:
             elif "64" in quality:
                 kbps = "64"
 
-            ydl_opts["outtmpl"] = os.path.join(audio_dir, "%(title)s.%(ext)s")
+            ydl_opts["outtmpl"] = os.path.join(audio_dir, "%(id)s.%(ext)s")
 
             if format_id:
                 ydl_opts["format"] = format_id
@@ -106,7 +116,7 @@ class DownloadService:
             else:
                 logger.warning("FFmpeg missing; saving raw audio stream.")
         else:
-            ydl_opts["outtmpl"] = os.path.join(video_dir, "%(title)s.%(ext)s")
+            ydl_opts["outtmpl"] = os.path.join(video_dir, "%(id)s.%(ext)s")
 
             if format_id:
                 if ffmpeg_available:
@@ -144,22 +154,56 @@ class DownloadService:
             if QueueService.is_cancelled(task_id):
                 raise Exception("Download cancelled by user")
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                filename = ydl.prepare_filename(info)
-
-                if download_type == "audio" and ffmpeg_available:
-                    filename = os.path.splitext(filename)[0] + ".mp3"
-                elif download_type == "video" and ffmpeg_available:
-                    filename = os.path.splitext(filename)[0] + ".mp4"
-
-                actual_size = 0
-                if os.path.exists(filename):
-                    actual_size = os.path.getsize(filename)
+            opts = ydl_opts.copy()
+            
+            # Try without cookies first (cleanest, no warnings)
+            opts["cookiesfrombrowser"] = None
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    filename = ydl.prepare_filename(info)
+            except Exception as e:
+                # Check if it fails due to bot protection or login requirement
+                err_msg = str(e).lower()
+                is_bot_or_restricted = any(x in err_msg for x in ["bot", "confirm", "sign in", "login", "cookie", "members only", "private"])
+                if is_bot_or_restricted:
+                    logger.warning("Download failed with bot-check or login restriction. Trying browser cookies fallback...")
+                    browsers = StorageService.get_available_browsers()
+                    last_exception = e
+                    filename = None
+                    info = None
+                    
+                    for browser in browsers:
+                        opts["cookiesfrombrowser"] = (browser,)
+                        try:
+                            with yt_dlp.YoutubeDL(opts) as ydl:
+                                info = ydl.extract_info(url, download=True)
+                                filename = ydl.prepare_filename(info)
+                                break
+                        except Exception as be:
+                            last_exception = be
+                            if "cookie" in str(be).lower() or "browser" in str(be).lower() or "permission" in str(be).lower():
+                                logger.warning("Failed to download with browser %s cookies: %s", browser, be)
+                                continue
+                            raise
+                    
+                    if filename is None or info is None:
+                        raise last_exception
                 else:
-                    actual_size = info.get("filesize") or info.get("filesize_approx") or 0
+                    raise
 
-                return filename, actual_size
+            if download_type == "audio" and ffmpeg_available:
+                filename = os.path.splitext(filename)[0] + ".mp3"
+            elif download_type == "video" and ffmpeg_available:
+                filename = os.path.splitext(filename)[0] + ".mp4"
+
+            actual_size = 0
+            if os.path.exists(filename):
+                actual_size = os.path.getsize(filename)
+            else:
+                actual_size = info.get("filesize") or info.get("filesize_approx") or 0
+
+            return filename, actual_size
 
         try:
             filepath, size = await loop.run_in_executor(None, run_ytdl)

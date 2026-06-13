@@ -42,5 +42,32 @@ class StorageService:
 
     @classmethod
     def is_duplicate(cls, file_name: str, folder_type: str) -> bool:
-        folder = cls.get_path(folder_type)
-        return os.path.exists(os.path.join(folder, file_name))
+      folder = cls.get_path(folder_type)
+      return os.path.exists(os.path.join(folder, file_name))
+
+    @classmethod
+    def get_available_browsers(cls) -> list[str]:
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        app_data = os.environ.get("APPDATA", "")
+        browsers = []
+        
+        # Firefox (does not lock cookie database while running, highly reliable fallback)
+        if app_data and os.path.exists(os.path.join(app_data, "Mozilla", "Firefox", "Profiles")):
+            browsers.append("firefox")
+        # Chrome
+        if local_app_data and os.path.exists(os.path.join(local_app_data, "Google", "Chrome", "User Data")):
+            browsers.append("chrome")
+        # Brave
+        if local_app_data and os.path.exists(os.path.join(local_app_data, "BraveSoftware", "Brave-Browser", "User Data")):
+            browsers.append("brave")
+        # Edge
+        if local_app_data and os.path.exists(os.path.join(local_app_data, "Microsoft", "Edge", "User Data")):
+            browsers.append("edge")
+            
+        if not browsers:
+            browsers.append("chrome")
+        return browsers
+
+    @classmethod
+    def get_available_browser(cls) -> str:
+        return cls.get_available_browsers()[0]

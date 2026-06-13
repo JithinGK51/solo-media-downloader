@@ -1,12 +1,17 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:share_plus/share_plus.dart';
+
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter/services.dart';
 import 'package:dungen/services/api_service.dart';
 import 'package:dungen/screens/player_screen.dart';
+
 
 class MediaVaultScreen extends StatefulWidget {
   const MediaVaultScreen({super.key});
@@ -28,6 +33,225 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
   List<String> _favoriteIds = [];
   Map<String, String> _renamedTitles = {};
 
+  // Local device download status maps
+  final Map<String, bool> _localExists = {};
+  final Map<String, double> _localDownloadProgress = {};
+  final Map<String, String> _localDownloadStatus = {}; // 'downloading', 'completed', 'failed'
+  final Map<String, bool> _localThumbExists = {};
+  String? _localDocsDirPath;
+  String? _publicDownloadDirPath;
+
+  Future<bool> _requestStoragePermission() async {
+    if (!Platform.isAndroid) return true;
+    var status = await Permission.storage.status;
+    if (status.isGranted) return true;
+    
+    status = await Permission.storage.request();
+    if (status.isGranted) return true;
+    
+    try {
+      final dir = Directory('/storage/emulated/0/Download/dungen');
+      if (!dir.existsSync()) {
+        dir.createSync(recursive: true);
+      }
+      final file = File('${dir.path}/.write_test');
+      file.writeAsStringSync('test');
+      file.deleteSync();
+      return true;
+    } catch (_) {}
+    
+    return false;
+  }
+
+  Future<String> _getLocalPath(String type, String fileName) async {
+    if (_publicDownloadDirPath == null) {
+      await _initPreferences();
+    }
+    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    return '$baseDir/downloads/$type/$fileName';
+  }
+
+  Future<String> _getLocalThumbnailPath(String taskId) async {
+    if (_publicDownloadDirPath == null) {
+      await _initPreferences();
+    }
+    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    return '$baseDir/downloads/thumbnails/$taskId.jpg';
+  }
+
+  String _getLocalThumbnailPathSync(String taskId) {
+    if (_publicDownloadDirPath == null) return '';
+    return '$_publicDownloadDirPath/downloads/thumbnails/$taskId.jpg';
+  }
+
+
+  Future<void> _downloadThumbnailOnly(String taskId, String url) async {
+    try {
+      final localThumbPath = await _getLocalThumbnailPath(taskId);
+      final hasPermission = await _requestStoragePermission();
+      if (!hasPermission) return;
+      
+      final thumbDir = Directory(localThumbPath).parent;
+      if (!thumbDir.existsSync()) {
+        thumbDir.createSync(recursive: true);
+      }
+      
+      await _api.downloadFile(url, localThumbPath);
+      if (mounted) {
+        setState(() {
+          _localThumbExists[taskId] = true;
+        });
+      }
+    } catch (e) {
+      debugPrint('Error downloading thumbnail: $e');
+    }
+  }
+
+  void _checkLocalFiles() async {
+    for (var task in _tasks) {
+      final taskId = (task['task_id'] ?? task['id'] ?? '').toString();
+      final status = task['status']?.toString().toLowerCase() ?? 'queued';
+      if (status == 'completed') {
+        final filePath = task['file_path']?.toString() ?? '';
+        final type = task['type']?.toString() ?? 'video';
+        final fileName = filePath.split('/').last.split('\\').last;
+        if (fileName.isNotEmpty) {
+          final localPath = await _getLocalPath(type, fileName);
+          final file = File(localPath);
+          final exists = file.existsSync() && file.lengthSync() > 1024;
+          if (_localExists[taskId] != exists) {
+            if (mounted) {
+              setState(() {
+                _localExists[taskId] = exists;
+              });
+            }
+          }
+
+          final localThumbPath = await _getLocalThumbnailPath(taskId);
+          final thumbFile = File(localThumbPath);
+          final thumbExists = thumbFile.existsSync() && thumbFile.lengthSync() > 0;
+          if (_localThumbExists[taskId] != thumbExists) {
+            if (mounted) {
+              setState(() {
+                _localThumbExists[taskId] = thumbExists;
+              });
+            }
+          }
+          
+          // Auto-download to device if completed on server but not yet saved locally
+          if (!exists && _localDownloadStatus[taskId] == null) {
+            _downloadToDevice(task);
+          } else if (exists && !thumbExists && task['thumbnail'] != null && task['thumbnail'].toString().isNotEmpty) {
+            _downloadThumbnailOnly(taskId, task['thumbnail'].toString());
+          }
+        }
+      }
+    }
+  }
+
+  Future<void> _saveTasksToLocalCache() async {
+    if (_tasks.isNotEmpty) {
+      try {
+        final jsonStr = json.encode(_tasks);
+        await _prefs?.setString('cached_tasks', jsonStr);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _loadTasksFromLocalCache() async {
+    final jsonStr = _prefs?.getString('cached_tasks');
+    if (jsonStr != null && jsonStr.isNotEmpty) {
+      try {
+        final decoded = json.decode(jsonStr);
+        if (decoded is List && mounted) {
+          setState(() {
+            _tasks = decoded;
+          });
+          _checkLocalFiles();
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _downloadToDevice(dynamic task) async {
+    final taskId = (task['task_id'] ?? task['id'] ?? '').toString();
+    if (_localDownloadStatus[taskId] == 'downloading') return;
+
+    final hasPermission = await _requestStoragePermission();
+    if (!hasPermission) {
+      _showSystemError('STORAGE PERMISSION DENIED: Cannot save locally.');
+      if (mounted) {
+        setState(() {
+          _localDownloadStatus[taskId] = 'failed';
+        });
+      }
+      return;
+    }
+
+    final filePath = task['file_path']?.toString() ?? '';
+    final type = task['type']?.toString() ?? 'video';
+    final fileName = filePath.split('/').last.split('\\').last;
+    if (fileName.isEmpty) return;
+
+    final playUrl = '${_api.apiBaseUrl}/downloads/$type/$fileName';
+    final localPath = await _getLocalPath(type, fileName);
+    final localThumbPath = await _getLocalThumbnailPath(taskId);
+
+    if (mounted) {
+      setState(() {
+        _localDownloadStatus[taskId] = 'downloading';
+        _localDownloadProgress[taskId] = 0.0;
+      });
+    }
+
+    try {
+      final dir = Directory(localPath).parent;
+      if (!dir.existsSync()) {
+        dir.createSync(recursive: true);
+      }
+      final thumbDir = Directory(localThumbPath).parent;
+      if (!thumbDir.existsSync()) {
+        thumbDir.createSync(recursive: true);
+      }
+
+      await _api.downloadFile(playUrl, localPath, onProgress: (progress) {
+        if (mounted) {
+          setState(() {
+            _localDownloadProgress[taskId] = progress;
+          });
+        }
+      });
+
+      final thumbnailNetworkUrl = task['thumbnail']?.toString() ?? '';
+      if (thumbnailNetworkUrl.isNotEmpty) {
+        try {
+          await _api.downloadFile(thumbnailNetworkUrl, localThumbPath);
+          if (mounted) {
+            setState(() {
+              _localThumbExists[taskId] = true;
+            });
+          }
+        } catch (thumbErr) {
+          debugPrint('Error downloading thumbnail: $thumbErr');
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _localDownloadStatus[taskId] = 'completed';
+          _localExists[taskId] = true;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _localDownloadStatus[taskId] = 'failed';
+        });
+      }
+      debugPrint('Error downloading to device: $e');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -41,12 +265,37 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
 
   Future<void> _initPreferences() async {
     _prefs = await SharedPreferences.getInstance();
+    final docDir = await getApplicationDocumentsDirectory();
+    
+    String pubPath;
+    if (Platform.isAndroid) {
+      final dir = Directory('/storage/emulated/0/Download/dungen');
+      try {
+        if (!dir.existsSync()) {
+          dir.createSync(recursive: true);
+        }
+        pubPath = dir.path;
+      } catch (e) {
+        debugPrint('Error creating public download directory: $e');
+        pubPath = '${docDir.path}/dungen';
+      }
+    } else {
+      pubPath = '${docDir.path}/dungen';
+    }
+
+    try {
+      Directory('$pubPath/downloads/video').createSync(recursive: true);
+      Directory('$pubPath/downloads/audio').createSync(recursive: true);
+      Directory('$pubPath/downloads/thumbnails').createSync(recursive: true);
+    } catch (_) {}
+
     if (mounted) {
       setState(() {
+        _localDocsDirPath = docDir.path;
+        _publicDownloadDirPath = pubPath;
         _favoriteIds = _prefs?.getStringList('favorite_ids') ?? [];
         final renameJson = _prefs?.getString('renamed_titles') ?? '{}';
         try {
-          // Parse a simple json manually to avoid extra library dependencies
           final Map<String, dynamic> decoded = Map<String, dynamic>.from(
             Uri.splitQueryString(renameJson.replaceAll(RegExp(r'[{}" ]'), '').replaceAll(',', '&'))
           );
@@ -55,6 +304,7 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
           _renamedTitles = {};
         }
       });
+      await _loadTasksFromLocalCache();
     }
   }
 
@@ -79,10 +329,13 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
           setState(() {
             _tasks = data;
           });
+          _saveTasksToLocalCache();
+          _checkLocalFiles();
         }
       },
       onError: (err) {
         debugPrint('MediaVault WebSocket error: $err');
+        _loadTasksFromLocalCache();
       },
     );
   }
@@ -94,8 +347,12 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
         setState(() {
           _tasks = data;
         });
+        _saveTasksToLocalCache();
+        _checkLocalFiles();
       }
-    } catch (_) {}
+    } catch (_) {
+      _loadTasksFromLocalCache();
+    }
   }
 
   @override
@@ -120,7 +377,7 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
     _saveFavorites();
   }
 
-  void _renameTask(String taskId, String currentTitle) {
+  void _renameTask(String taskId, String currentTitle, [Map<String, dynamic>? task]) {
     final controller = TextEditingController(text: _renamedTitles[taskId] ?? currentTitle);
     showDialog(
       context: context,
@@ -169,16 +426,22 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: Colors.black),
-              onPressed: () {
+              onPressed: () async {
                 final newTitle = controller.text.trim();
                 if (newTitle.isNotEmpty) {
                   setState(() {
                     _renamedTitles[taskId] = newTitle;
                   });
                   _saveRenamedTitles();
+                  
+                  // Also rename the physical file on device storage
+                  if (task != null) {
+                    _renameLocalFile(taskId, task, newTitle);
+                  }
+                  
                   _showSystemMessage('GATE RENAME APPLIED');
                 }
-                Navigator.pop(context);
+                if (mounted) Navigator.pop(context);
               },
               child: const Text('APPLY'),
             ),
@@ -188,28 +451,50 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
     );
   }
 
-  void _shareTask(Map<String, dynamic> task) {
-    final filePath = task['file_path']?.toString() ?? '';
-    final type = task['type']?.toString() ?? 'video';
-    
-    if (filePath.isEmpty) {
-      _showSystemError('GATE LINK IS UNSTABLE: Download incomplete.');
-      return;
-    }
+  /// Renames the local physical file on device storage to match the new display title.
+  Future<void> _renameLocalFile(String taskId, Map<String, dynamic> task, String newTitle) async {
+    try {
+      final filePath = task['file_path']?.toString() ?? '';
+      final type = task['type']?.toString() ?? 'video';
 
-    // Extract filename from platform path safely
-    final fileName = filePath.split('/').last.split('\\').last;
-    if (fileName.isEmpty) {
-      _showSystemError('GATE FILENAME ERROR.');
-      return;
-    }
+      if (filePath.isEmpty) return;
 
-    // Construct the static host address URL for sharing
-    final shareUrl = '${_api.apiBaseUrl}/downloads/$type/$fileName';
-    Share.share('Secure Media Extract:\n$shareUrl');
+      final oldFileName = filePath.split('/').last.split('\\').last;
+      if (oldFileName.isEmpty) return;
+
+      // Extract the original file extension (e.g. .mp4, .mp3)
+      final dotIdx = oldFileName.lastIndexOf('.');
+      final extension = dotIdx != -1 ? oldFileName.substring(dotIdx) : '';
+
+      // Build safe new filename: strip any illegal characters
+      final safeTitle = newTitle.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
+      if (safeTitle.isEmpty) return;
+
+      final newFileName = '$safeTitle$extension';
+      if (newFileName == oldFileName) return; // Nothing to do
+
+      final oldPath = await _getLocalPath(type, oldFileName);
+      final oldFile = File(oldPath);
+      if (!oldFile.existsSync()) return; // File not downloaded locally, nothing to rename
+
+      // Build new path in same directory
+      final directory = oldFile.parent.path;
+      final newPath = '$directory/$newFileName';
+
+      // Rename file
+      await oldFile.rename(newPath);
+
+      debugPrint('Renamed local file: $oldPath → $newPath');
+    } catch (e) {
+      debugPrint('Error renaming local file: $e');
+      // Non-critical: fail silently (display name is still updated in-app)
+    }
   }
 
-  void _playMedia(Map<String, dynamic> task) {
+
+
+  void _playMedia(Map<String, dynamic> task) async {
+    final taskId = (task['task_id'] ?? task['id'] ?? '').toString();
     final filePath = task['file_path']?.toString() ?? '';
     final type = task['type']?.toString() ?? 'video';
     
@@ -225,17 +510,24 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
       return;
     }
 
-    final playUrl = '${_api.apiBaseUrl}/downloads/$type/$fileName';
-    final title = _renamedTitles[task['task_id'] ?? task['id']] ?? task['title'] ?? 'Extracted File';
-    
+    final completedPlaylist = _tasks.where((t) {
+      final status = t['status']?.toString().toLowerCase() ?? 'queued';
+      final tType = t['type']?.toString() ?? 'video';
+      return status == 'completed' && tType == type;
+    }).toList();
+
+    int initialIndex = completedPlaylist.indexWhere((t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId);
+    if (initialIndex == -1) {
+      initialIndex = 0;
+    }
+
+    if (!mounted) return;
     Navigator.push(
       context,
       PageRouteBuilder(
         pageBuilder: (context, animation, secondaryAnimation) => PlayerScreen(
-          url: playUrl,
-          title: title,
-          type: type,
-          thumbnail: task['thumbnail'],
+          playlist: completedPlaylist,
+          initialIndex: initialIndex,
         ),
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
           return FadeTransition(opacity: animation, child: child);
@@ -246,7 +538,52 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
 
   Future<void> _deleteTask(String taskId) async {
     try {
+      final task = _tasks.firstWhere(
+        (t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId,
+        orElse: () => null,
+      );
+
+      if (task != null) {
+        final filePath = task['file_path']?.toString() ?? '';
+        final type = task['type']?.toString() ?? 'video';
+        final fileName = filePath.split('/').last.split('\\').last;
+        
+        if (fileName.isNotEmpty) {
+          final localPath = await _getLocalPath(type, fileName);
+          final file = File(localPath);
+          if (file.existsSync()) {
+            try {
+              file.deleteSync();
+              debugPrint('Local file deleted: $localPath');
+            } catch (err) {
+              debugPrint('Failed to delete local file: $err');
+            }
+          }
+        }
+
+        final localThumbPath = await _getLocalThumbnailPath(taskId);
+        final thumbFile = File(localThumbPath);
+        if (thumbFile.existsSync()) {
+          try {
+            thumbFile.deleteSync();
+            debugPrint('Local thumbnail deleted: $localThumbPath');
+          } catch (err) {
+            debugPrint('Failed to delete local thumbnail: $err');
+          }
+        }
+      }
+
       await _api.deleteTask(taskId);
+      
+      if (mounted) {
+        setState(() {
+          _localExists.remove(taskId);
+          _localThumbExists.remove(taskId);
+          _localDownloadStatus.remove(taskId);
+          _localDownloadProgress.remove(taskId);
+        });
+      }
+
       _showSystemMessage('SHADOW CLEANSING: Core deleted successfully.');
       _pollTasks();
     } catch (e) {
@@ -509,15 +846,23 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
                     children: [
                       ClipRRect(
                         borderRadius: BorderRadius.circular(6),
-                        child: task['thumbnail'] != null && task['thumbnail'].toString().isNotEmpty
-                            ? Image.network(
-                                task['thumbnail'],
+                        child: _localThumbExists[taskId] == true
+                            ? Image.file(
+                                File(_getLocalThumbnailPathSync(taskId)),
                                 width: 50,
                                 height: 40,
                                 fit: BoxFit.cover,
                                 errorBuilder: (context, error, stackTrace) => _buildFallbackTileIcon(type),
                               )
-                            : _buildFallbackTileIcon(type),
+                            : (task['thumbnail'] != null && task['thumbnail'].toString().isNotEmpty
+                                ? Image.network(
+                                    task['thumbnail'],
+                                    width: 50,
+                                    height: 40,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (context, error, stackTrace) => _buildFallbackTileIcon(type),
+                                  )
+                                : _buildFallbackTileIcon(type)),
                       ),
                       if (status == 'completed')
                         Container(
@@ -576,6 +921,10 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
                                 style: GoogleFonts.outfit(fontSize: 9, color: Colors.grey),
                               ),
                             ],
+                            if (status == 'completed') ...[
+                              const SizedBox(width: 12),
+                              _buildLocalDownloadBadge(taskId, task),
+                            ],
                           ],
                         ),
                       ],
@@ -619,7 +968,7 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
 
               const Divider(color: Color(0xFF161626), height: 20),
 
-              // Action Row: Favorite, Rename, Share, Delete
+              // Action Row: Favorite, Rename, Delete
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
@@ -636,18 +985,14 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
                   // Rename Button
                   IconButton(
                     icon: const Icon(Icons.edit_outlined, color: Colors.grey, size: 18),
-                    onPressed: () => _renameTask(taskId, task['title'] ?? ''),
+                    onPressed: () {
+                      final taskObj = _tasks.firstWhere(
+                        (t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId,
+                        orElse: () => null,
+                      );
+                      _renameTask(taskId, task['title'] ?? '', taskObj);
+                    },
                     tooltip: 'Rename',
-                  ),
-                  // Share Button (Only enabled if completed)
-                  IconButton(
-                    icon: Icon(
-                      Icons.share_outlined,
-                      color: status == 'completed' ? const Color(0xFF00E5FF) : Colors.grey.withOpacity(0.5),
-                      size: 18,
-                    ),
-                    onPressed: status == 'completed' ? () => _shareTask(task) : null,
-                    tooltip: 'Share Extracted Link',
                   ),
                   // Delete Button
                   IconButton(
@@ -673,6 +1018,86 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
         type == 'video' ? Icons.play_arrow_rounded : Icons.music_note_rounded,
         color: Colors.white24,
         size: 18,
+      ),
+    );
+  }
+
+  Widget _buildLocalDownloadBadge(String taskId, Map<String, dynamic> task) {
+    final localStatus = _localDownloadStatus[taskId];
+    final progress = _localDownloadProgress[taskId] ?? 0.0;
+    final exists = _localExists[taskId] ?? false;
+
+    if (exists) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.offline_pin_rounded, color: Color(0xFF10B981), size: 12),
+          const SizedBox(width: 4),
+          Text(
+            'SAVED TO DEVICE',
+            style: GoogleFonts.outfit(fontSize: 9, color: const Color(0xFF10B981), fontWeight: FontWeight.bold),
+          ),
+        ],
+      );
+    }
+
+    if (localStatus == 'downloading') {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const SizedBox(
+            width: 10,
+            height: 10,
+            child: CircularProgressIndicator(strokeWidth: 1.5, valueColor: AlwaysStoppedAnimation(Color(0xFF00E5FF))),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            'SAVING TO DEVICE: ${(progress * 100).toStringAsFixed(0)}%',
+            style: GoogleFonts.outfit(fontSize: 9, color: const Color(0xFF00E5FF), fontWeight: FontWeight.bold),
+          ),
+        ],
+      );
+    }
+
+    if (localStatus == 'failed') {
+      return GestureDetector(
+        onTap: () => _downloadToDevice(task),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.error_outline_rounded, color: Colors.redAccent, size: 12),
+            const SizedBox(width: 4),
+            Text(
+              'DEVICE SAVE FAILED (TAP TO RETRY)',
+              style: GoogleFonts.outfit(
+                fontSize: 9, 
+                color: Colors.redAccent, 
+                fontWeight: FontWeight.bold,
+                decoration: TextDecoration.underline,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return GestureDetector(
+      onTap: () => _downloadToDevice(task),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.download_for_offline_rounded, color: Colors.grey, size: 12),
+          const SizedBox(width: 4),
+          Text(
+            'NOT SAVED LOCALLY (TAP TO SAVE)',
+            style: GoogleFonts.outfit(
+              fontSize: 9, 
+              color: Colors.grey, 
+              fontWeight: FontWeight.bold,
+              decoration: TextDecoration.underline,
+            ),
+          ),
+        ],
       ),
     );
   }

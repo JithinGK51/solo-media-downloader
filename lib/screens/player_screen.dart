@@ -1,23 +1,23 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:video_player/video_player.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:volume_controller/volume_controller.dart';
+import 'package:dungen/services/api_service.dart';
 
 class PlayerScreen extends StatefulWidget {
-  final String url;
-  final String title;
-  final String type; // 'video' or 'audio'
-  final String? thumbnail;
+  final List<dynamic> playlist;
+  final int initialIndex;
 
   const PlayerScreen({
     super.key,
-    required this.url,
-    required this.title,
-    required this.type,
-    this.thumbnail,
+    required this.playlist,
+    required this.initialIndex,
   });
 
   @override
@@ -35,16 +35,29 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
   double _volumeBeforeMute = 1.0;
   bool _isLooping = false;
   
+  // Playlist navigation variables
+  late int _currentIndex;
+  bool _autoplayActive = true;
+  final ApiService _api = ApiService();
+  String? _currentPlayUrl;
+  String? _currentThumbnailPath;
+
+  dynamic get _currentItem => widget.playlist[_currentIndex];
+
   // Audio state values
   Duration _audioPosition = Duration.zero;
   Duration _audioDuration = Duration.zero;
   bool _audioIsPlaying = false;
   double _audioVolume = 1.0;
 
+  // Device (system) volume — 0.0 to 1.0
+  double _deviceVolume = 0.5;
+
   // Audio Stream subscriptions
   StreamSubscription? _posSub;
   StreamSubscription? _durSub;
   StreamSubscription? _stateSub;
+  StreamSubscription<double>? _volumeSub;
   
   // Custom Aspect Ratio Settings: 0 = normal (fit), 1 = cover (zoom), 2 = stretch
   int _aspectRatioMode = 0;
@@ -54,27 +67,46 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
   late AnimationController _pulseController;
   late AnimationController _waveController;
 
+  Future<String> _getPlayUrl(dynamic item) async {
+    final type = item['type']?.toString() ?? 'video';
+    final filePath = item['file_path']?.toString() ?? '';
+    final fileName = filePath.split('/').last.split('\\').last;
+    if (fileName.isEmpty) return '';
+
+    final docDir = await getApplicationDocumentsDirectory();
+    final pubDir = Platform.isAndroid 
+        ? Directory('/storage/emulated/0/Download/dungen')
+        : Directory('${docDir.path}/dungen');
+        
+    final localPath = '${pubDir.path}/downloads/$type/$fileName';
+    if (File(localPath).existsSync()) {
+      return localPath;
+    }
+    
+    return '${_api.apiBaseUrl}/downloads/$type/$fileName';
+  }
+
+  Future<String?> _getThumbnailPath(dynamic item) async {
+    final taskId = (item['task_id'] ?? item['id'] ?? '').toString();
+    if (taskId.isEmpty) return null;
+
+    final docDir = await getApplicationDocumentsDirectory();
+    final pubDir = Platform.isAndroid 
+        ? Directory('/storage/emulated/0/Download/dungen')
+        : Directory('${docDir.path}/dungen');
+        
+    final localThumbPath = '${pubDir.path}/downloads/thumbnails/$taskId.jpg';
+    if (File(localThumbPath).existsSync()) {
+      return localThumbPath;
+    }
+    return item['thumbnail']?.toString();
+  }
+
   @override
   void initState() {
     super.initState();
+    _currentIndex = widget.initialIndex;
     
-    final isVideo = widget.type == 'video';
-    
-    if (isVideo) {
-      // Initialize VideoPlayerController
-      _controller = VideoPlayerController.networkUrl(Uri.parse(widget.url))
-        ..initialize().then((_) {
-          if (mounted) {
-            setState(() {
-              _isInitialized = true;
-            });
-            _controller!.play();
-          }
-        });
-    } else {
-      _initAudioPlayer();
-    }
-
     // Audio Visualizer Animations
     _rotationController = AnimationController(
       vsync: this,
@@ -90,21 +122,144 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
       vsync: this,
       duration: const Duration(milliseconds: 2000),
     )..repeat();
+
+    _initializePlayer(_currentIndex);
+    _initDeviceVolume();
   }
 
-  Future<void> _initAudioPlayer() async {
+  /// Reads the current device volume and starts listening for changes
+  /// (e.g. user pressing physical hardware buttons).
+  Future<void> _initDeviceVolume() async {
+    // Don't show the system volume UI overlay when we change it programmatically
+    VolumeController.instance.showSystemUI = false;
+
+    // Read current volume
+    final current = await VolumeController.instance.getVolume();
+    if (mounted) {
+      setState(() {
+        _deviceVolume = current.clamp(0.0, 1.0);
+        _audioVolume = _deviceVolume;
+      });
+    }
+
+    // Listen for hardware button changes
+    _volumeSub = VolumeController.instance.addListener((vol) {
+      if (mounted) {
+        setState(() {
+          _deviceVolume = vol.clamp(0.0, 1.0);
+          _audioVolume = _deviceVolume;
+          _isMuted = _deviceVolume == 0.0;
+        });
+        // Keep the audio player in sync with the device volume
+        final isVideo = _currentItem['type'] == 'video';
+        if (isVideo) {
+          _controller?.setVolume(_deviceVolume);
+        } else {
+          _audioPlayer?.setVolume(_deviceVolume);
+        }
+      }
+    });
+  }
+
+  void _videoListener() {
+    if (_controller == null || !_isInitialized) return;
+    final value = _controller!.value;
+    if (value.position >= value.duration && !value.isPlaying) {
+      _controller!.removeListener(_videoListener);
+      if (_autoplayActive && !_isLooping) {
+        _playNext();
+      }
+    }
+  }
+
+  Future<void> _initializePlayer(int index) async {
+    _isInitialized = false;
+    _controller?.removeListener(_videoListener);
+    _controller?.dispose();
+    _controller = null;
+    
+    _posSub?.cancel();
+    _durSub?.cancel();
+    _stateSub?.cancel();
+    _audioPlayer?.dispose();
+    _audioPlayer = null;
+    
+    setState(() {
+      _currentIndex = index;
+      _currentPlayUrl = null;
+      _currentThumbnailPath = null;
+    });
+
+    final item = widget.playlist[index];
+    final playUrl = await _getPlayUrl(item);
+    final thumbnail = await _getThumbnailPath(item);
+
+    setState(() {
+      _currentPlayUrl = playUrl;
+      _currentThumbnailPath = thumbnail;
+    });
+
+    final isVideo = item['type'] == 'video';
+    final isNetwork = playUrl.startsWith('http://') || playUrl.startsWith('https://');
+    
+    if (isVideo) {
+      _controller = isNetwork
+          ? VideoPlayerController.networkUrl(Uri.parse(playUrl))
+          : VideoPlayerController.file(File(playUrl));
+      
+      try {
+        await _controller!.initialize();
+        if (mounted) {
+          setState(() {
+            _isInitialized = true;
+          });
+          _controller!.setPlaybackSpeed(_playbackSpeed);
+          _controller!.setVolume(_isMuted ? 0.0 : 1.0);
+          _controller!.setLooping(_isLooping);
+          _controller!.play();
+          _controller!.addListener(_videoListener);
+        }
+      } catch (error) {
+        debugPrint('Error initializing video: $error');
+        _showPlayError(error.toString());
+      }
+    } else {
+      await _initAudioPlayer(playUrl, item['title'] ?? 'Extracted Audio', thumbnail);
+    }
+  }
+
+  Future<void> _initAudioPlayer(String playUrl, String title, String? thumbnail) async {
     _audioPlayer = AudioPlayer();
+    final isNetwork = playUrl.startsWith('http://') || playUrl.startsWith('https://');
     try {
       await _audioPlayer!.setAudioSource(
-        AudioSource.uri(
-          Uri.parse(widget.url),
-          tag: MediaItem(
-            id: widget.url,
-            album: "Shadow Chamber",
-            title: widget.title,
-            artUri: widget.thumbnail != null && widget.thumbnail!.isNotEmpty ? Uri.parse(widget.thumbnail!) : null,
-          ),
-        ),
+        isNetwork
+            ? AudioSource.uri(
+                Uri.parse(playUrl),
+                tag: MediaItem(
+                  id: playUrl,
+                  album: "Shadow Chamber",
+                  title: title,
+                  artUri: thumbnail != null && thumbnail.isNotEmpty
+                      ? (thumbnail.startsWith('http') || thumbnail.startsWith('https')
+                          ? Uri.parse(thumbnail)
+                          : Uri.file(thumbnail))
+                      : null,
+                ),
+              )
+            : AudioSource.file(
+                playUrl,
+                tag: MediaItem(
+                  id: playUrl,
+                  album: "Shadow Chamber",
+                  title: title,
+                  artUri: thumbnail != null && thumbnail.isNotEmpty
+                      ? (thumbnail.startsWith('http') || thumbnail.startsWith('https')
+                          ? Uri.parse(thumbnail)
+                          : Uri.file(thumbnail))
+                      : null,
+                ),
+              ),
       );
 
       _posSub = _audioPlayer!.positionStream.listen((pos) {
@@ -136,30 +291,92 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
             }
           });
         }
+        
+        if (state.processingState == ProcessingState.completed) {
+          if (_autoplayActive && !_isLooping) {
+            _playNext();
+          }
+        }
       });
 
       if (mounted) {
         setState(() {
           _isInitialized = true;
         });
+        _audioPlayer!.setSpeed(_playbackSpeed);
+        _audioPlayer!.setVolume(_isMuted ? 0.0 : _audioVolume);
+        _audioPlayer!.setLoopMode(_isLooping ? LoopMode.one : LoopMode.off);
         _audioPlayer!.play();
       }
     } catch (e) {
       debugPrint('Error initializing audio: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to load audio: $e')),
-        );
-      }
+      _showPlayError(e.toString());
     }
+  }
+
+  void _showPlayError(String error) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('PLAYBACK ERROR: $error'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+      Future.delayed(const Duration(seconds: 2), () {
+        if (mounted) {
+          Navigator.pop(context);
+        }
+      });
+    }
+  }
+
+  void _playNext() {
+    if (widget.playlist.isEmpty) return;
+    int nextIndex = _currentIndex + 1;
+    if (nextIndex >= widget.playlist.length) {
+      nextIndex = 0;
+    }
+    _initializePlayer(nextIndex);
+    _showSystemMessage('PLAYING NEXT CORE: ${widget.playlist[nextIndex]['title']}');
+  }
+
+  void _playPrevious() {
+    if (widget.playlist.isEmpty) return;
+    int prevIndex = _currentIndex - 1;
+    if (prevIndex < 0) {
+      prevIndex = widget.playlist.length - 1;
+    }
+    _initializePlayer(prevIndex);
+    _showSystemMessage('PLAYING PREVIOUS CORE: ${widget.playlist[prevIndex]['title']}');
+  }
+
+  void _showSystemMessage(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          msg,
+          style: GoogleFonts.outfit(fontWeight: FontWeight.bold, color: Colors.white, letterSpacing: 0.5),
+        ),
+        backgroundColor: const Color(0xFF0D0D18),
+        duration: const Duration(seconds: 2),
+        shape: RoundedRectangleBorder(
+          side: const BorderSide(color: Color(0xFF00E5FF), width: 1.5),
+          borderRadius: BorderRadius.circular(10),
+        ),
+      ),
+    );
   }
 
   @override
   void dispose() {
+    _controller?.removeListener(_videoListener);
     _controller?.dispose();
     _posSub?.cancel();
     _durSub?.cancel();
     _stateSub?.cancel();
+    _volumeSub?.cancel();
+    VolumeController.instance.removeListener();
     _audioPlayer?.dispose();
     _rotationController.dispose();
     _pulseController.dispose();
@@ -179,7 +396,8 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
 
   void _seekRelative(int seconds) {
     if (!_isInitialized) return;
-    if (widget.type == 'video') {
+    final isVideo = _currentItem['type'] == 'video';
+    if (isVideo) {
       final currentPosition = _controller!.value.position;
       final targetPosition = currentPosition + Duration(seconds: seconds);
       
@@ -208,7 +426,8 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
 
   void _togglePlay() {
     if (!_isInitialized) return;
-    if (widget.type == 'video') {
+    final isVideo = _currentItem['type'] == 'video';
+    if (isVideo) {
       setState(() {
         if (_controller!.value.isPlaying) {
           _controller!.pause();
@@ -243,7 +462,8 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
     setState(() {
       _playbackSpeed = nextSpeed;
     });
-    if (widget.type == 'video') {
+    final isVideo = _currentItem['type'] == 'video';
+    if (isVideo) {
       _controller!.setPlaybackSpeed(_playbackSpeed);
     } else {
       _audioPlayer?.setSpeed(_playbackSpeed);
@@ -254,45 +474,50 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
     if (!_isInitialized) return;
     setState(() {
       _isMuted = !_isMuted;
-      if (widget.type == 'video') {
-        if (_isMuted) {
-          _volumeBeforeMute = _controller!.value.volume;
-          _controller!.setVolume(0.0);
-        } else {
-          _controller!.setVolume(_volumeBeforeMute);
-        }
-      } else {
-        if (_isMuted) {
-          _volumeBeforeMute = _audioPlayer!.volume;
-          _audioPlayer!.setVolume(0.0);
-        } else {
-          _audioPlayer!.setVolume(_volumeBeforeMute);
-        }
-      }
     });
+    if (_isMuted) {
+      _volumeBeforeMute = _deviceVolume;
+      _setDeviceAndPlayerVolume(0.0);
+    } else {
+      final restore = _volumeBeforeMute > 0.0 ? _volumeBeforeMute : 0.5;
+      _setDeviceAndPlayerVolume(restore);
+    }
+  }
+
+  /// Sets volume on both the device and the active player.
+  void _setDeviceAndPlayerVolume(double val) {
+    final clamped = val.clamp(0.0, 1.0);
+    // Update device system volume (this also moves the hardware ring)
+    VolumeController.instance.setVolume(clamped);
+    setState(() {
+      _deviceVolume = clamped;
+      _audioVolume = clamped;
+      _isMuted = clamped == 0.0;
+    });
+    // Sync the active player
+    final isVideo = _currentItem['type'] == 'video';
+    if (isVideo) {
+      _controller?.setVolume(clamped);
+    } else {
+      _audioPlayer?.setVolume(clamped);
+    }
   }
 
   void _changeVolume(double val) {
-    if (!_isInitialized) return;
-    setState(() {
-      _isMuted = val == 0.0;
-      if (widget.type == 'video') {
-        _controller!.setVolume(val);
-      } else {
-        _audioPlayer?.setVolume(val);
-      }
-    });
+    _setDeviceAndPlayerVolume(val);
   }
 
   void _toggleLoop() {
     setState(() {
       _isLooping = !_isLooping;
     });
-    if (widget.type == 'video') {
+    final isVideo = _currentItem['type'] == 'video';
+    if (isVideo) {
       _controller?.setLooping(_isLooping);
     } else {
       _audioPlayer?.setLoopMode(_isLooping ? LoopMode.one : LoopMode.off);
     }
+    _showSystemMessage(_isLooping ? 'LOOP PLAYBACK ACTIVE' : 'LOOP PLAYBACK INACTIVE');
   }
 
   void _cycleAspectRatio() {
@@ -309,7 +534,7 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
 
   @override
   Widget build(BuildContext context) {
-    final isVideo = widget.type == 'video';
+    final isVideo = _currentItem['type'] == 'video';
     final themeColor = isVideo ? const Color(0xFF00E5FF) : const Color(0xFF8B3CFF);
 
     return Scaffold(
@@ -399,7 +624,7 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              widget.title.toUpperCase(),
+                              (_currentItem['title']?.toString() ?? 'Extracted Core').toUpperCase(),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: GoogleFonts.outfit(
@@ -412,14 +637,38 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                                 ],
                               ),
                             ),
-                            Text(
-                              isVideo ? 'VIDEO EXTRACTION DATA' : 'AUDIO EXTRACTION DATA',
-                              style: GoogleFonts.outfit(
-                                fontSize: 9,
-                                fontWeight: FontWeight.bold,
-                                color: themeColor,
-                                letterSpacing: 1.5,
-                              ),
+                            Row(
+                              children: [
+                                Text(
+                                  isVideo ? 'VIDEO EXTRACTION DATA' : 'AUDIO EXTRACTION DATA',
+                                  style: GoogleFonts.outfit(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.bold,
+                                    color: themeColor,
+                                    letterSpacing: 1.5,
+                                  ),
+                                ),
+                                if (_autoplayActive) ...[
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                    decoration: BoxDecoration(
+                                      color: themeColor.withOpacity(0.15),
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(color: themeColor.withOpacity(0.4), width: 1),
+                                    ),
+                                    child: Text(
+                                      'AUTOPLAY',
+                                      style: GoogleFonts.outfit(
+                                        fontSize: 7,
+                                        fontWeight: FontWeight.bold,
+                                        color: themeColor,
+                                        letterSpacing: 0.5,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
                           ],
                         ),
@@ -450,7 +699,6 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
     return Stack(
       alignment: Alignment.center,
       children: [
-        // The actual video widget matching aspect ratio configuration
         _buildConfiguredVideoBox(),
 
         // Gestures: double tap left for rewind, right for fast forward
@@ -481,9 +729,7 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
   Widget _buildConfiguredVideoBox() {
     final videoAR = _controller!.value.aspectRatio;
     
-    // Fit aspect ratios: 0 = Fit, 1 = Cover, 2 = Stretch
     if (_aspectRatioMode == 1) {
-      // Cover (Zoom/Fill)
       return SizedBox.expand(
         child: FittedBox(
           fit: BoxFit.cover,
@@ -495,12 +741,10 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
         ),
       );
     } else if (_aspectRatioMode == 2) {
-      // Stretch
       return SizedBox.expand(
         child: VideoPlayer(_controller!),
       );
     } else {
-      // Fit
       return AspectRatio(
         aspectRatio: videoAR,
         child: VideoPlayer(_controller!),
@@ -514,18 +758,17 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           const SizedBox(height: 80),
-          // Rotating audio visualizer disc
           AnimatedBuilder(
             animation: _rotationController,
             builder: (context, child) {
               return Stack(
                 alignment: Alignment.center,
                 children: [
-                  // Multi-layered pulsing visualizer backglows
                   AnimatedBuilder(
                     animation: _pulseController,
                     builder: (context, child) {
-                      final scale = 1.0 + (_pulseController.value * 0.12);
+                      final activeVol = _isMuted ? 0.0 : _audioVolume;
+                      final scale = 1.0 + (_pulseController.value * 0.12 * activeVol);
                       return Transform.scale(
                         scale: scale,
                         child: Container(
@@ -539,7 +782,7 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                             ),
                             boxShadow: [
                               BoxShadow(
-                                color: themeColor.withOpacity(0.25 * _pulseController.value),
+                                color: themeColor.withOpacity(0.25 * _pulseController.value * activeVol),
                                 blurRadius: 32,
                                 spreadRadius: 4,
                               ),
@@ -550,7 +793,6 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                     },
                   ),
                   
-                  // Rotating external tick rings
                   Transform.rotate(
                     angle: _rotationController.value * 2 * math.pi,
                     child: CustomPaint(
@@ -559,7 +801,6 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                     ),
                   ),
                   
-                  // Internal rotating cover disc
                   Transform.rotate(
                     angle: -_rotationController.value * 2 * math.pi,
                     child: Container(
@@ -569,14 +810,16 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                         shape: BoxShape.circle,
                         color: const Color(0xFF090912),
                         border: Border.all(color: themeColor, width: 2.0),
-                        image: widget.thumbnail != null && widget.thumbnail!.isNotEmpty
+                        image: _currentThumbnailPath != null && _currentThumbnailPath!.isNotEmpty
                             ? DecorationImage(
-                                image: NetworkImage(widget.thumbnail!),
+                                image: (_currentThumbnailPath!.startsWith('http') || _currentThumbnailPath!.startsWith('https'))
+                                    ? NetworkImage(_currentThumbnailPath!) as ImageProvider
+                                    : FileImage(File(_currentThumbnailPath!)) as ImageProvider,
                                 fit: BoxFit.cover,
                               )
                             : null,
                       ),
-                      child: widget.thumbnail == null || widget.thumbnail!.isEmpty
+                      child: _currentThumbnailPath == null || _currentThumbnailPath!.isEmpty
                           ? Center(
                               child: Icon(
                                 Icons.music_note_rounded,
@@ -588,7 +831,6 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                     ),
                   ),
 
-                  // Core center circle indicator
                   Container(
                     width: 44,
                     height: 44,
@@ -614,7 +856,6 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
           ),
           const SizedBox(height: 50),
 
-          // Cyberpunk visualizer waves in outfit font
           Text(
             _audioIsPlaying ? 'RESONATING MANA CORE' : 'CORE IN STANDBY',
             style: GoogleFonts.outfit(
@@ -624,9 +865,28 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
               letterSpacing: 2.5,
             ),
           ),
+          if (_autoplayActive) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: themeColor.withOpacity(0.1),
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(color: themeColor.withOpacity(0.3), width: 1),
+              ),
+              child: Text(
+                'AUTOPLAY ACTIVE',
+                style: GoogleFonts.outfit(
+                  fontSize: 8,
+                  fontWeight: FontWeight.bold,
+                  color: themeColor,
+                  letterSpacing: 1.0,
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 8),
 
-          // Wave lines
           SizedBox(
             height: 36,
             width: 220,
@@ -638,6 +898,9 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                     animationVal: _waveController.value,
                     color: themeColor,
                     isPlaying: _audioIsPlaying,
+                    volume: _isMuted ? 0.0 : _deviceVolume,
+                    positionMs: _audioPosition.inMilliseconds,
+                    playbackSpeed: _playbackSpeed,
                   ),
                 );
               },
@@ -763,18 +1026,41 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // 1. Time Slider and Duration display
           _buildSlider(isVideo, themeColor),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
 
-          // 2. Playback actions (Speed, Loop, SeekBack, Play/Pause, SeekForward, Aspect Ratio/Mute)
+          // Row 1: Utility Controls (Autoplay, Loop, Speed, Mute/Aspect)
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceEvenly,
             children: [
-              // Speed control button
+              IconButton(
+                icon: Icon(
+                  _autoplayActive ? Icons.playlist_play_rounded : Icons.playlist_remove_rounded,
+                  color: _autoplayActive ? themeColor : Colors.white60,
+                  size: 22,
+                ),
+                onPressed: () {
+                  setState(() {
+                    _autoplayActive = !_autoplayActive;
+                  });
+                  _showSystemMessage(_autoplayActive ? 'AUTOPLAY ENABLED (CONTINUOUS PLAYBACK)' : 'AUTOPLAY DISABLED');
+                },
+                tooltip: 'Continuous Playback (Autoplay)',
+              ),
+
+              IconButton(
+                icon: Icon(
+                  Icons.loop_rounded,
+                  color: _isLooping ? themeColor : Colors.white60,
+                  size: 22,
+                ),
+                onPressed: _toggleLoop,
+                tooltip: 'Loop Playback',
+              ),
+
               IconButton(
                 icon: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(4),
                     border: Border.all(color: Colors.white30),
@@ -783,33 +1069,64 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                     '${_playbackSpeed}x',
                     style: GoogleFonts.outfit(
                       color: Colors.white,
-                      fontSize: 10,
+                      fontSize: 9,
                       fontWeight: FontWeight.bold,
                     ),
                   ),
                 ),
                 onPressed: _changeSpeed,
-                tooltip: 'Speed',
+                tooltip: 'Playback Speed',
               ),
 
-              // Loop control button
-              IconButton(
-                icon: Icon(
-                  Icons.loop_rounded,
-                  color: _isLooping ? themeColor : Colors.white,
-                  size: 24,
-                ),
-                onPressed: _toggleLoop,
-                tooltip: 'Loop Playback',
-              ),
+              isVideo
+                  ? IconButton(
+                      icon: Icon(
+                        _aspectRatioMode == 0
+                            ? Icons.fit_screen_rounded
+                            : _aspectRatioMode == 1
+                                ? Icons.fullscreen_rounded
+                                : Icons.aspect_ratio_rounded,
+                        color: Colors.white60,
+                        size: 22,
+                      ),
+                      onPressed: _cycleAspectRatio,
+                      tooltip: _aspectRatioMode == 0
+                          ? 'Fit'
+                          : _aspectRatioMode == 1
+                              ? 'Cover'
+                              : 'Stretch',
+                    )
+                  : IconButton(
+                      icon: Icon(
+                        _isMuted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                        color: _isMuted ? Colors.redAccent : Colors.white60,
+                        size: 22,
+                      ),
+                      onPressed: _toggleMute,
+                    ),
+            ],
+          ),
+          const SizedBox(height: 12),
 
-              // Skip backward 10s
+          // Row 2: Main Playback Controls (Rewind, Previous, Play/Pause, Next, Forward)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
               IconButton(
-                icon: const Icon(Icons.replay_10_rounded, color: Colors.white, size: 28),
+                icon: const Icon(Icons.replay_10_rounded, color: Colors.white, size: 26),
                 onPressed: () => _seekRelative(-10),
               ),
 
-              // Glowing Play/Pause Center Trigger
+              IconButton(
+                icon: Icon(
+                  Icons.skip_previous_rounded,
+                  color: widget.playlist.length > 1 ? Colors.white : Colors.white24,
+                  size: 30,
+                ),
+                onPressed: widget.playlist.length > 1 ? _playPrevious : null,
+                tooltip: 'Previous Item',
+              ),
+
               GestureDetector(
                 onTap: _togglePlay,
                 child: Container(
@@ -829,7 +1146,7 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                   ),
                   child: Center(
                     child: Icon(
-                      (isVideo ? _controller!.value.isPlaying : _audioIsPlaying)
+                      (isVideo ? (_controller?.value.isPlaying ?? false) : _audioIsPlaying)
                           ? Icons.pause_rounded
                           : Icons.play_arrow_rounded,
                       color: themeColor,
@@ -839,43 +1156,23 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                 ),
               ),
 
-              // Skip forward 10s
               IconButton(
-                icon: const Icon(Icons.forward_10_rounded, color: Colors.white, size: 28),
-                onPressed: () => _seekRelative(10),
+                icon: Icon(
+                  Icons.skip_next_rounded,
+                  color: widget.playlist.length > 1 ? Colors.white : Colors.white24,
+                  size: 30,
+                ),
+                onPressed: widget.playlist.length > 1 ? _playNext : null,
+                tooltip: 'Next Item',
               ),
 
-              // Video: Aspect Ratio Cycle. Audio: Mute Toggle.
-              isVideo
-                  ? IconButton(
-                      icon: Icon(
-                        _aspectRatioMode == 0
-                            ? Icons.fit_screen_rounded
-                            : _aspectRatioMode == 1
-                                ? Icons.fullscreen_rounded
-                                : Icons.aspect_ratio_rounded,
-                        color: Colors.white,
-                        size: 24,
-                      ),
-                      onPressed: _cycleAspectRatio,
-                      tooltip: _aspectRatioMode == 0
-                          ? 'Fit'
-                          : _aspectRatioMode == 1
-                              ? 'Cover'
-                              : 'Stretch',
-                    )
-                  : IconButton(
-                      icon: Icon(
-                        _isMuted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
-                        color: _isMuted ? Colors.redAccent : Colors.white,
-                        size: 24,
-                      ),
-                      onPressed: _toggleMute,
-                    ),
+              IconButton(
+                icon: const Icon(Icons.forward_10_rounded, color: Colors.white, size: 26),
+                onPressed: () => _seekRelative(10),
+              ),
             ],
           ),
 
-          // 3. Audio Mode Volume Slider Control (if audio type)
           if (!isVideo) ...[
             const SizedBox(height: 16),
             Padding(
@@ -895,9 +1192,13 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
                         inactiveTrackColor: Colors.white12,
                         thumbColor: themeColor,
                         thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4),
+                        overlayShape: SliderComponentShape.noOverlay,
                       ),
                       child: Slider(
-                        value: _isMuted ? 0.0 : _audioVolume,
+                        // Always show real device volume (0.0–1.0)
+                        value: _deviceVolume.clamp(0.0, 1.0),
+                        min: 0.0,
+                        max: 1.0,
                         onChanged: _changeVolume,
                       ),
                     ),
@@ -959,11 +1260,17 @@ class WaveLinePainter extends CustomPainter {
   final double animationVal;
   final Color color;
   final bool isPlaying;
+  final double volume;
+  final int positionMs;
+  final double playbackSpeed;
 
   WaveLinePainter({
     required this.animationVal,
     required this.color,
     required this.isPlaying,
+    required this.volume,
+    required this.positionMs,
+    required this.playbackSpeed,
   });
 
   @override
@@ -985,8 +1292,28 @@ class WaveLinePainter extends CustomPainter {
       // Calculate dynamic bar height
       double heightMultiplier = 0.15;
       if (isPlaying) {
-        // Compose multiple sine waves to make it look like a real audio visualizer
-        heightMultiplier = 0.2 + 0.8 * math.sin(animationVal * 2 * math.pi + i * 0.8).abs() * math.cos(i * 0.1).abs();
+        // Compose multiple sine and cosine waves to create a highly dynamic and responsive wave
+        // We use positionMs, playbackSpeed, and animationVal to simulate real-time frequency analysis.
+        // We scale the amplitude directly with the volume level.
+        final double timeSeed = (positionMs / 1000.0) * playbackSpeed;
+        
+        // Multi-frequency wave calculation:
+        // Lower indexes act like bass (lower frequency, higher amplitude variation)
+        // Higher indexes act like treble (higher frequency, lower amplitude variation)
+        final double freq = 1.0 + (i % 4) * 0.75;
+        final double phase = i * 0.45;
+        
+        double waveVal = math.sin(timeSeed * freq * 2.0 * math.pi + animationVal * 2.0 * math.pi + phase).abs();
+        double waveVal2 = math.cos(timeSeed * (freq * 1.5) * math.pi - animationVal * math.pi + phase).abs();
+        
+        // Combine frequencies
+        double combinedWave = (waveVal * 0.7 + waveVal2 * 0.3);
+        
+        // Apply volume scaling (so turning down volume directly decreases wave height)
+        heightMultiplier = (0.15 + 0.85 * combinedWave) * volume.clamp(0.0, 1.0);
+      } else {
+        // Small flat resting pulse when paused
+        heightMultiplier = 0.08 + (math.sin(animationVal * 2.0 * math.pi + i * 0.5).abs() * 0.04);
       }
       
       final double barH = h * heightMultiplier;
@@ -999,5 +1326,10 @@ class WaveLinePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant WaveLinePainter oldDelegate) => true;
+  bool shouldRepaint(covariant WaveLinePainter oldDelegate) =>
+      oldDelegate.animationVal != animationVal ||
+      oldDelegate.isPlaying != isPlaying ||
+      oldDelegate.volume != volume ||
+      oldDelegate.positionMs != positionMs ||
+      oldDelegate.playbackSpeed != playbackSpeed;
 }

@@ -1,6 +1,7 @@
 import yt_dlp
 import asyncio
 from typing import Dict, Any
+from app.services.storage_service import StorageService
 
 class YouTubeHandler:
     @staticmethod
@@ -11,15 +12,48 @@ class YouTubeHandler:
     async def extract_metadata(url: str) -> Dict[str, Any]:
         loop = asyncio.get_event_loop()
         def _extract():
+            browsers = StorageService.get_available_browsers()
             ydl_opts = {
                 'skip_download': True,
                 'extract_flat': False,
                 'quiet': True,
                 'no_warnings': True,
-                'cookiefile': None, # Can be added if auth needed
+                'cookiefile': None,
+                'source_address': '0.0.0.0',
+                'http_headers': {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                },
+                'extractor_args': {
+                    'youtube': {
+                        'player_client': ['android', 'ios']
+                    }
+                }
             }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                return ydl.extract_info(url, download=False)
+            
+            # Try without cookies first (cleanest, no warnings)
+            ydl_opts['cookiesfrombrowser'] = None
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    return ydl.extract_info(url, download=False)
+            except Exception as e:
+                # Check if it fails due to bot protection or login requirement
+                err_msg = str(e).lower()
+                is_bot_or_restricted = any(x in err_msg for x in ["bot", "confirm", "sign in", "login", "cookie", "members only", "private"])
+                if is_bot_or_restricted:
+                    last_exception = e
+                    for browser in browsers:
+                        ydl_opts['cookiesfrombrowser'] = (browser,)
+                        try:
+                            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                return ydl.extract_info(url, download=False)
+                        except Exception as be:
+                            last_exception = be
+                            if "cookie" in str(be).lower() or "browser" in str(be).lower() or "permission" in str(be).lower():
+                                continue
+                            raise
+                    raise last_exception
+                else:
+                    raise
         
         try:
             info = await loop.run_in_executor(None, _extract)

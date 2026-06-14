@@ -9,6 +9,7 @@ import 'package:just_audio_background/just_audio_background.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:volume_controller/volume_controller.dart';
 import 'package:dungen/services/api_service.dart';
+import 'package:dungen/services/local_media_store.dart';
 
 class PlayerScreen extends StatefulWidget {
   final List<dynamic> playlist;
@@ -73,12 +74,8 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
     final fileName = filePath.split('/').last.split('\\').last;
     if (fileName.isEmpty) return '';
 
-    final docDir = await getApplicationDocumentsDirectory();
-    final pubDir = Platform.isAndroid 
-        ? Directory('/storage/emulated/0/Download/dungen')
-        : Directory('${docDir.path}/dungen');
-        
-    final localPath = '${pubDir.path}/downloads/$type/$fileName';
+    final pubPath = await LocalMediaStore().getPublicPath();
+    final localPath = '$pubPath/downloads/$type/$fileName';
     if (File(localPath).existsSync()) {
       return localPath;
     }
@@ -90,12 +87,8 @@ class _PlayerScreenState extends State<PlayerScreen> with TickerProviderStateMix
     final taskId = (item['task_id'] ?? item['id'] ?? '').toString();
     if (taskId.isEmpty) return null;
 
-    final docDir = await getApplicationDocumentsDirectory();
-    final pubDir = Platform.isAndroid 
-        ? Directory('/storage/emulated/0/Download/dungen')
-        : Directory('${docDir.path}/dungen');
-        
-    final localThumbPath = '${pubDir.path}/downloads/thumbnails/$taskId.jpg';
+    final pubPath = await LocalMediaStore().getPublicPath();
+    final localThumbPath = '$pubPath/downloads/thumbnails/$taskId.jpg';
     if (File(localThumbPath).existsSync()) {
       return localThumbPath;
     }

@@ -11,6 +11,9 @@ import 'package:dungen/services/api_service.dart';
 import 'package:dungen/screens/media_vault_screen.dart';
 import 'package:dungen/screens/favorites_screen.dart';
 import 'package:dungen/screens/settings_screen.dart';
+import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:dungen/services/local_media_store.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -39,38 +42,16 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
   String? _publicDownloadDirPath;
 
   Future<void> _initPreferences() async {
-    final docDir = await getApplicationDocumentsDirectory();
-    String pubPath;
-    if (Platform.isAndroid) {
-      final dir = Directory('/storage/emulated/0/Download/dungen');
-      try {
-        if (!dir.existsSync()) {
-          dir.createSync(recursive: true);
-        }
-        pubPath = dir.path;
-      } catch (e) {
-        debugPrint('Error creating public download directory: $e');
-        pubPath = '${docDir.path}/dungen';
-      }
-    } else {
-      pubPath = '${docDir.path}/dungen';
-    }
-    _publicDownloadDirPath = pubPath;
+    _publicDownloadDirPath = await LocalMediaStore().getPublicPath();
   }
 
   Future<String> _getLocalPath(String type, String fileName) async {
-    if (_publicDownloadDirPath == null) {
-      await _initPreferences();
-    }
-    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    final baseDir = await LocalMediaStore().getPublicPath();
     return '$baseDir/downloads/$type/$fileName';
   }
 
   Future<String> _getLocalThumbnailPath(String taskId) async {
-    if (_publicDownloadDirPath == null) {
-      await _initPreferences();
-    }
-    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    final baseDir = await LocalMediaStore().getPublicPath();
     return '$baseDir/downloads/thumbnails/$taskId.jpg';
   }
 
@@ -273,7 +254,6 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
       
       _showSystemMessage('ARISE! ${res['message']}');
       _startTasksListener();
-      _navigateToMediaVault(); 
     } catch (e) {
       _showSystemError('EXTRACTION FAILED: ${e.toString().replaceAll('HttpException: ', '')}');
     } finally {
@@ -362,10 +342,13 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
 
   Future<void> _deleteTask(String taskId) async {
     try {
-      final task = _tasks.firstWhere(
-        (t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId,
-        orElse: () => null,
-      );
+      dynamic task;
+      for (var t in _tasks) {
+        if ((t['task_id'] ?? t['id'] ?? '').toString() == taskId) {
+          task = t;
+          break;
+        }
+      }
 
       if (task != null) {
         final filePath = task['file_path']?.toString() ?? '';
@@ -398,6 +381,29 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
       }
 
       await _api.deleteTask(taskId);
+
+      LocalMediaStore().deletedTaskIds.add(taskId);
+
+      // Clean up from local persistent cache (data.json & SharedPreferences)
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final jsonStr = prefs.getString('cached_tasks') ?? '[]';
+        List<dynamic> cached = json.decode(jsonStr) is List ? json.decode(jsonStr) : [];
+        cached.removeWhere((t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId);
+        await prefs.setString('cached_tasks', json.encode(cached));
+        
+        // Save to public data.json
+        await LocalMediaStore().saveTasks(cached);
+      } catch (e) {
+        debugPrint('Failed to delete task from local cache on dashboard: $e');
+      }
+
+      if (mounted) {
+        setState(() {
+          _tasks.removeWhere((t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId);
+        });
+      }
+
       _showSystemMessage('SHADOW CLEANSING: Core deleted successfully.');
       _startTasksListener();
     } catch (e) {
@@ -582,13 +588,15 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                       style: GoogleFonts.outfit(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.white),
                     ),
                     const SizedBox(height: 4),
-                    Row(
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
                           status.toUpperCase(),
                           style: GoogleFonts.outfit(fontSize: 9, fontWeight: FontWeight.bold, color: statusColor, letterSpacing: 0.5),
                         ),
-                        const SizedBox(width: 12),
                         Text(
                           task['speed'] ?? '',
                           style: GoogleFonts.outfit(fontSize: 9, color: Colors.grey),
@@ -961,10 +969,13 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
     const double maxRadius = 150.0;
 
     // Find if there is an active downloading task to trigger dashboard download animation
-    final downloadingTask = _tasks.firstWhere(
-      (t) => t['status']?.toString().toLowerCase() == 'downloading',
-      orElse: () => null,
-    );
+    dynamic downloadingTask;
+    for (var t in _tasks) {
+      if (t['status']?.toString().toLowerCase() == 'downloading') {
+        downloadingTask = t;
+        break;
+      }
+    }
     final isDownloading = downloadingTask != null;
     final double progressVal = downloadingTask != null
         ? (downloadingTask['progress'] != null ? (downloadingTask['progress'] as num).toDouble() / 100.0 : 0.0)

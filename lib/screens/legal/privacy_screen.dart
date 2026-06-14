@@ -26,7 +26,7 @@ class PrivacyScreen extends StatelessWidget {
         LegalSection(
           title: '3. Information Stored Locally',
           content:
-              'The following data is stored exclusively on your device:\n\n• Backend server URL you configure\n• Favorite task IDs (stored in app preferences)\n• Custom renamed titles for media items\n• App settings and preferences\n\nThis data never leaves your device and is not accessible to us.',
+              'The following data is stored exclusively on your device:\n\n• Backend server URL you configure\n• Favorite task IDs (stored in app preferences)\n• App settings and preferences\n\nThis data never leaves your device and is not accessible to us.',
         ),
         LegalSection(
           title: '4. Network Communications',

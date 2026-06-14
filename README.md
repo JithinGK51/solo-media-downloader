@@ -110,7 +110,8 @@ solo-media-downloader/
 │   │       ├── content_guidelines.dart # Content Guidelines
 │   │       └── ...                  # Data Policy, Disclaimer, Open Source Info
 │   └── services/
-│       └── api_service.dart         # REST Client & WebSocket Manager
+│       ├── api_service.dart         # REST Client & WebSocket Manager
+│       └── local_media_store.dart   # Scoped Storage & local data.json persistence manager
 │
 ├── backend/                         # PYTHON FASTAPI BACKEND
 │   ├── main.py                      # Server bootstrap, static folders, lifecycle hooks
@@ -169,6 +170,33 @@ solo-media-downloader/
 ### 4. WebSocket Updates
 * **Endpoint:** `WS /api/ws`
 * **Description:** Stream JSON updates containing active task states like `"progress"`, `"speed"`, and `"eta"`.
+
+---
+
+## 🌟 S-Rank Core Features & Google Play Console Readiness
+
+This project implements advanced engineering practices to be fully compatible with modern Google Play Console policies and Scoped Storage requirements:
+
+### 1. Zero-Permission Scoped Storage (`Android/media/`)
+* **Visible User Vault**: Media files, thumbnails, and databases are saved directly to `/storage/emulated/0/Android/media/com.dungen.shadow51.dungen/dungen/` on Android.
+* **No Permission Dialogs**: Relocating storage from public directories to the app's media path eliminates the need for broad storage access permissions. The app runs without triggering Android permission popups, ensuring instant compliance with Google Play Store Scoped Storage policies.
+* **Auto-Discovery & Gallery Integration**: Downloaded videos and audios are automatically scanned by the Android Media Store, making them immediately playable in the user's default gallery, music players, and files app.
+* **Complete App Uninstall Cleanup**: Android automatically cleans up the directory when the app is uninstalled, ensuring no leftover junk files.
+
+### 2. Dual-Layer Redundant Metadata Cache (`data.json` + SharedPreferences)
+* **Metadata Persistence**: Download states, file qualities, play urls, and formats are logged to a public `data.json` file in the scoped storage directory.
+* **Data Recovery**: Clearing application cache, reinstalling the app, or updating to a new version will **not** lose your local download history. On launch, the app automatically scans and merges `data.json` with the app's internal database cache (`SharedPreferences`).
+
+### 3. Bulletproof Delete Synchronization (No Resurrections)
+* **Permanent Erasure**: Deleting a task inside the app permanently deletes:
+  1. The physical media file (mp3/mp4) on storage.
+  2. The associated thumbnail image.
+  3. The item's entry in `data.json` and `SharedPreferences`.
+  4. The task from the backend server queue.
+* **Singleton State Guard**: Utilizes a global singleton set (`deletedTaskIds`) to block race conditions and prevent WebSockets or background updates from resurrecting deleted cards.
+
+### 4. Adaptive Wrap Layouts
+* **Layout Safeguards**: Horizontal details sections (like download status, speed tracker, and local storage badges) use a responsive `Wrap` layout to prevent `RenderFlex` overflows on narrow device screens or larger system accessibility fonts.
 
 ---
 

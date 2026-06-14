@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:dungen/services/api_service.dart';
 import 'package:dungen/screens/player_screen.dart';
+import 'package:dungen/services/local_media_store.dart';
 
 
 class FavoritesScreen extends StatefulWidget {
@@ -28,7 +29,6 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
 
   SharedPreferences? _prefs;
   List<String> _favoriteIds = [];
-  Map<String, String> _renamedTitles = {};
 
   // Local device download status maps
   final Map<String, bool> _localExists = {};
@@ -39,40 +39,16 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
   String? _publicDownloadDirPath;
 
   Future<bool> _requestStoragePermission() async {
-    if (!Platform.isAndroid) return true;
-    var status = await Permission.storage.status;
-    if (status.isGranted) return true;
-    
-    status = await Permission.storage.request();
-    if (status.isGranted) return true;
-    
-    try {
-      final dir = Directory('/storage/emulated/0/Download/dungen');
-      if (!dir.existsSync()) {
-        dir.createSync(recursive: true);
-      }
-      final file = File('${dir.path}/.write_test');
-      file.writeAsStringSync('test');
-      file.deleteSync();
-      return true;
-    } catch (_) {}
-    
-    return false;
+    return true;
   }
 
   Future<String> _getLocalPath(String type, String fileName) async {
-    if (_publicDownloadDirPath == null) {
-      await _initPreferences();
-    }
-    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    final baseDir = await LocalMediaStore().getPublicPath();
     return '$baseDir/downloads/$type/$fileName';
   }
 
   Future<String> _getLocalThumbnailPath(String taskId) async {
-    if (_publicDownloadDirPath == null) {
-      await _initPreferences();
-    }
-    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    final baseDir = await LocalMediaStore().getPublicPath();
     return '$baseDir/downloads/thumbnails/$taskId.jpg';
   }
 
@@ -105,6 +81,104 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
   }
 
   void _checkLocalFiles() async {
+    List<dynamic> currentTasks = List.from(_tasks);
+    bool listModified = false;
+
+    // Map existing local file paths from current tasks
+    final Map<String, bool> fileNamesInTasks = {};
+    for (var task in currentTasks) {
+      final filePath = task['file_path']?.toString() ?? '';
+      final name = filePath.split('/').last.split('\\').last;
+      if (name.isNotEmpty) {
+        fileNamesInTasks[name] = true;
+      }
+    }
+
+    // Scan physical folders
+    final baseDir = _publicDownloadDirPath ?? await LocalMediaStore().getPublicPath();
+    final videoDir = Directory('$baseDir/downloads/video');
+    final audioDir = Directory('$baseDir/downloads/audio');
+
+    List<FileSystemEntity> files = [];
+    try {
+      if (videoDir.existsSync()) {
+        files.addAll(videoDir.listSync());
+      }
+      if (audioDir.existsSync()) {
+        files.addAll(audioDir.listSync());
+      }
+    } catch (e) {
+      debugPrint('Error listing physical directories: $e');
+    }
+
+    for (var entity in files) {
+      if (entity is File) {
+        final path = entity.path;
+        final name = path.split('/').last.split('\\').last;
+        if (name.isEmpty || name.startsWith('.')) continue;
+
+        final isAudio = path.contains('${Platform.pathSeparator}audio${Platform.pathSeparator}') || path.contains('/audio/');
+        final type = isAudio ? 'audio' : 'video';
+
+        // Check if this file is represented in tasks
+        if (!fileNamesInTasks.containsKey(name)) {
+            // Found a local physical file that is not in the tasks list!
+            // Synthesize a task for it.
+            final dotIdx = name.lastIndexOf('.');
+            final titleWithoutExt = dotIdx != -1 ? name.substring(0, dotIdx) : name;
+            final taskId = titleWithoutExt;
+
+            int size = 0;
+            int timestamp = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+            try {
+              size = entity.lengthSync();
+              timestamp = entity.lastModifiedSync().millisecondsSinceEpoch ~/ 1000;
+            } catch (_) {}
+
+            final synthesized = {
+              'task_id': taskId,
+              'id': taskId,
+              'title': titleWithoutExt.replaceAll('_', ' '),
+              'url': '',
+              'type': type,
+              'quality': 'local',
+              'status': 'completed',
+              'progress': 100.0,
+              'speed': '0 KB/s',
+              'eta': '00:00',
+              'error': null,
+              'file_path': path,
+              'play_url': path,
+              'file_size': size,
+              'thumbnail': '',
+              'author': 'Local Storage',
+              'duration': 0,
+              'timestamp': timestamp,
+            };
+
+            currentTasks.add(synthesized);
+            fileNamesInTasks[name] = true;
+            listModified = true;
+          }
+        }
+      }
+
+    if (listModified) {
+      // Sort tasks by timestamp newest first
+      currentTasks.sort((a, b) {
+        final aTime = a['timestamp'] as num? ?? 0;
+        final bTime = b['timestamp'] as num? ?? 0;
+        return bTime.compareTo(aTime);
+      });
+      
+      if (mounted) {
+        setState(() {
+          _tasks = currentTasks;
+        });
+        _saveTasksToLocalCache();
+      }
+    }
+
     for (var task in _tasks) {
       final taskId = (task['task_id'] ?? task['id'] ?? '').toString();
       final status = task['status']?.toString().toLowerCase() ?? 'queued';
@@ -136,7 +210,8 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
           }
           
           // Auto-download to device if completed on server but not yet saved locally
-          if (!exists && _localDownloadStatus[taskId] == null) {
+          final isRemoteTask = task['url'] != null && task['url'].toString().isNotEmpty;
+          if (!exists && isRemoteTask && _localDownloadStatus[taskId] == null) {
             _downloadToDevice(task);
           } else if (exists && !thumbExists && task['thumbnail'] != null && task['thumbnail'].toString().isNotEmpty) {
             _downloadThumbnailOnly(taskId, task['thumbnail'].toString());
@@ -147,26 +222,37 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
   }
 
   Future<void> _saveTasksToLocalCache() async {
-    if (_tasks.isNotEmpty) {
-      try {
-        final jsonStr = json.encode(_tasks);
-        await _prefs?.setString('cached_tasks', jsonStr);
-      } catch (_) {}
-    }
+    try {
+      final jsonStr = json.encode(_tasks);
+      await _prefs?.setString('cached_tasks', jsonStr);
+      await LocalMediaStore().saveTasks(_tasks);
+    } catch (_) {}
   }
 
   Future<void> _loadTasksFromLocalCache() async {
+    List<dynamic> localTasks = [];
     final jsonStr = _prefs?.getString('cached_tasks');
     if (jsonStr != null && jsonStr.isNotEmpty) {
       try {
         final decoded = json.decode(jsonStr);
-        if (decoded is List && mounted) {
-          setState(() {
-            _tasks = decoded;
-          });
-          _checkLocalFiles();
+        if (decoded is List) {
+          localTasks = decoded;
         }
       } catch (_) {}
+    }
+
+    List<dynamic> fileTasks = [];
+    try {
+      fileTasks = await LocalMediaStore().loadTasks();
+    } catch (_) {}
+
+    final merged = LocalMediaStore().mergeTasks(localTasks, fileTasks);
+    
+    if (mounted) {
+      setState(() {
+        _tasks = merged;
+      });
+      _checkLocalFiles();
     }
   }
 
@@ -261,23 +347,8 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
 
   Future<void> _initPreferences() async {
     _prefs = await SharedPreferences.getInstance();
+    final pubPath = await LocalMediaStore().getPublicPath();
     final docDir = await getApplicationDocumentsDirectory();
-    
-    String pubPath;
-    if (Platform.isAndroid) {
-      final dir = Directory('/storage/emulated/0/Download/dungen');
-      try {
-        if (!dir.existsSync()) {
-          dir.createSync(recursive: true);
-        }
-        pubPath = dir.path;
-      } catch (e) {
-        debugPrint('Error creating public download directory: $e');
-        pubPath = '${docDir.path}/dungen';
-      }
-    } else {
-      pubPath = '${docDir.path}/dungen';
-    }
 
     try {
       Directory('$pubPath/downloads/video').createSync(recursive: true);
@@ -290,15 +361,6 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
         _localDocsDirPath = docDir.path;
         _publicDownloadDirPath = pubPath;
         _favoriteIds = _prefs?.getStringList('favorite_ids') ?? [];
-        final renameJson = _prefs?.getString('renamed_titles') ?? '{}';
-        try {
-          final Map<String, dynamic> decoded = Map<String, dynamic>.from(
-            Uri.splitQueryString(renameJson.replaceAll(RegExp(r'[{}" ]'), '').replaceAll(',', '&'))
-          );
-          _renamedTitles = decoded.map((k, v) => MapEntry(k, Uri.decodeComponent(v)));
-        } catch (_) {
-          _renamedTitles = {};
-        }
       });
       await _loadTasksFromLocalCache();
     }
@@ -308,13 +370,72 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
     await _prefs?.setStringList('favorite_ids', _favoriteIds);
   }
 
+  List<dynamic> _mergeTasks(List<dynamic> cached, List<dynamic> server) {
+    final Map<String, Map<String, dynamic>> merged = {};
+    final deletedIds = LocalMediaStore().deletedTaskIds;
+    
+    // 1. Load cached tasks
+    for (var task in cached) {
+      if (task is Map<String, dynamic>) {
+        final id = (task['task_id'] ?? task['id'] ?? '').toString();
+        if (id.isNotEmpty && !deletedIds.contains(id)) {
+          merged[id] = Map<String, dynamic>.from(task);
+        }
+      }
+    }
+    
+    // 2. Override with server tasks
+    for (var task in server) {
+      if (task is Map<String, dynamic>) {
+        final id = (task['task_id'] ?? task['id'] ?? '').toString();
+        if (id.isNotEmpty && !deletedIds.contains(id)) {
+          if (merged.containsKey(id)) {
+            merged[id]!.addAll(task);
+          } else {
+            merged[id] = Map<String, dynamic>.from(task);
+          }
+        }
+      }
+    }
+    
+    final list = merged.values.toList();
+    list.sort((a, b) {
+      final aTime = a['timestamp'] as num? ?? 0;
+      final bTime = b['timestamp'] as num? ?? 0;
+      return bTime.compareTo(aTime);
+    });
+    
+    return list;
+  }
+
+  Future<List<dynamic>> _getFreshCachedTasks() async {
+    List<dynamic> localTasks = [];
+    final jsonStr = _prefs?.getString('cached_tasks');
+    if (jsonStr != null && jsonStr.isNotEmpty) {
+      try {
+        final decoded = json.decode(jsonStr);
+        if (decoded is List) {
+          localTasks = decoded;
+        }
+      } catch (_) {}
+    }
+
+    List<dynamic> fileTasks = [];
+    try {
+      fileTasks = await LocalMediaStore().loadTasks();
+    } catch (_) {}
+
+    return _mergeTasks(localTasks, fileTasks);
+  }
+
   void _startTasksStream() {
     _tasksSubscription?.cancel();
     _tasksSubscription = _api.streamTasks().listen(
-      (data) {
+      (data) async {
+        final cached = await _getFreshCachedTasks();
         if (mounted) {
           setState(() {
-            _tasks = data;
+            _tasks = _mergeTasks(cached, data);
           });
           _saveTasksToLocalCache();
           _checkLocalFiles();
@@ -330,9 +451,10 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
   Future<void> _pollTasks() async {
     try {
       final data = await _api.getAllTasks();
+      final cached = await _getFreshCachedTasks();
       if (mounted) {
         setState(() {
-          _tasks = data;
+          _tasks = _mergeTasks(cached, data);
         });
         _saveTasksToLocalCache();
         _checkLocalFiles();
@@ -627,7 +749,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
     final status = task['status']?.toString().toLowerCase() ?? 'queued';
     final type = task['type']?.toString() ?? 'video';
     
-    final displayTitle = _renamedTitles[taskId] ?? task['title'] ?? 'Extracted File';
+    final displayTitle = task['title'] ?? 'Extracted File';
     Color themeColor = type == 'video' ? const Color(0xFF00E5FF) : const Color(0xFF8B3CFF);
 
     return CustomPaint(
@@ -696,7 +818,10 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
                       ),
                     ),
                     const SizedBox(height: 4),
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
                           status.toUpperCase(),
@@ -707,17 +832,15 @@ class _FavoritesScreenState extends State<FavoritesScreen> with SingleTickerProv
                             letterSpacing: 0.5,
                           ),
                         ),
-                        if (status == 'completed') ...[
-                          const SizedBox(width: 8),
+                        if (status == 'completed')
                           _buildLocalDownloadBadge(taskId, task),
-                        ],
                       ],
                     ),
                   ],
                 ),
               ),
               const SizedBox(width: 10),
-              // Un-favorite action button (No share, rename, delete)
+              // Un-favorite action button (No share, delete)
               IconButton(
                 icon: const Icon(Icons.favorite_rounded, color: Colors.redAccent, size: 20),
                 onPressed: () => _toggleFavorite(taskId),

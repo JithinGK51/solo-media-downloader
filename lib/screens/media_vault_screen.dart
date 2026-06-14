@@ -11,6 +11,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter/services.dart';
 import 'package:dungen/services/api_service.dart';
 import 'package:dungen/screens/player_screen.dart';
+import 'package:dungen/services/local_media_store.dart';
 
 
 class MediaVaultScreen extends StatefulWidget {
@@ -31,7 +32,6 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
   // Local persistent settings
   SharedPreferences? _prefs;
   List<String> _favoriteIds = [];
-  Map<String, String> _renamedTitles = {};
 
   // Local device download status maps
   final Map<String, bool> _localExists = {};
@@ -42,40 +42,16 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
   String? _publicDownloadDirPath;
 
   Future<bool> _requestStoragePermission() async {
-    if (!Platform.isAndroid) return true;
-    var status = await Permission.storage.status;
-    if (status.isGranted) return true;
-    
-    status = await Permission.storage.request();
-    if (status.isGranted) return true;
-    
-    try {
-      final dir = Directory('/storage/emulated/0/Download/dungen');
-      if (!dir.existsSync()) {
-        dir.createSync(recursive: true);
-      }
-      final file = File('${dir.path}/.write_test');
-      file.writeAsStringSync('test');
-      file.deleteSync();
-      return true;
-    } catch (_) {}
-    
-    return false;
+    return true;
   }
 
   Future<String> _getLocalPath(String type, String fileName) async {
-    if (_publicDownloadDirPath == null) {
-      await _initPreferences();
-    }
-    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    final baseDir = await LocalMediaStore().getPublicPath();
     return '$baseDir/downloads/$type/$fileName';
   }
 
   Future<String> _getLocalThumbnailPath(String taskId) async {
-    if (_publicDownloadDirPath == null) {
-      await _initPreferences();
-    }
-    final baseDir = _publicDownloadDirPath ?? '/storage/emulated/0/Download/dungen';
+    final baseDir = await LocalMediaStore().getPublicPath();
     return '$baseDir/downloads/thumbnails/$taskId.jpg';
   }
 
@@ -108,6 +84,104 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
   }
 
   void _checkLocalFiles() async {
+    List<dynamic> currentTasks = List.from(_tasks);
+    bool listModified = false;
+
+    // Map existing local file paths from current tasks
+    final Map<String, bool> fileNamesInTasks = {};
+    for (var task in currentTasks) {
+      final filePath = task['file_path']?.toString() ?? '';
+      final name = filePath.split('/').last.split('\\').last;
+      if (name.isNotEmpty) {
+        fileNamesInTasks[name] = true;
+      }
+    }
+
+    // Scan physical folders
+    final baseDir = _publicDownloadDirPath ?? await LocalMediaStore().getPublicPath();
+    final videoDir = Directory('$baseDir/downloads/video');
+    final audioDir = Directory('$baseDir/downloads/audio');
+
+    List<FileSystemEntity> files = [];
+    try {
+      if (videoDir.existsSync()) {
+        files.addAll(videoDir.listSync());
+      }
+      if (audioDir.existsSync()) {
+        files.addAll(audioDir.listSync());
+      }
+    } catch (e) {
+      debugPrint('Error listing physical directories: $e');
+    }
+
+    for (var entity in files) {
+      if (entity is File) {
+        final path = entity.path;
+        final name = path.split('/').last.split('\\').last;
+        if (name.isEmpty || name.startsWith('.')) continue;
+
+        final isAudio = path.contains('${Platform.pathSeparator}audio${Platform.pathSeparator}') || path.contains('/audio/');
+        final type = isAudio ? 'audio' : 'video';
+
+        // Check if this file is represented in tasks
+        if (!fileNamesInTasks.containsKey(name)) {
+            // Found a local physical file that is not in the tasks list!
+            // Synthesize a task for it.
+            final dotIdx = name.lastIndexOf('.');
+            final titleWithoutExt = dotIdx != -1 ? name.substring(0, dotIdx) : name;
+            final taskId = titleWithoutExt;
+
+            int size = 0;
+            int timestamp = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+            try {
+              size = entity.lengthSync();
+              timestamp = entity.lastModifiedSync().millisecondsSinceEpoch ~/ 1000;
+            } catch (_) {}
+
+            final synthesized = {
+              'task_id': taskId,
+              'id': taskId,
+              'title': titleWithoutExt.replaceAll('_', ' '),
+              'url': '',
+              'type': type,
+              'quality': 'local',
+              'status': 'completed',
+              'progress': 100.0,
+              'speed': '0 KB/s',
+              'eta': '00:00',
+              'error': null,
+              'file_path': path,
+              'play_url': path,
+              'file_size': size,
+              'thumbnail': '',
+              'author': 'Local Storage',
+              'duration': 0,
+              'timestamp': timestamp,
+            };
+
+            currentTasks.add(synthesized);
+            fileNamesInTasks[name] = true;
+            listModified = true;
+          }
+        }
+      }
+
+    if (listModified) {
+      // Sort tasks by timestamp newest first
+      currentTasks.sort((a, b) {
+        final aTime = a['timestamp'] as num? ?? 0;
+        final bTime = b['timestamp'] as num? ?? 0;
+        return bTime.compareTo(aTime);
+      });
+      
+      if (mounted) {
+        setState(() {
+          _tasks = currentTasks;
+        });
+        _saveTasksToLocalCache();
+      }
+    }
+
     for (var task in _tasks) {
       final taskId = (task['task_id'] ?? task['id'] ?? '').toString();
       final status = task['status']?.toString().toLowerCase() ?? 'queued';
@@ -139,7 +213,8 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
           }
           
           // Auto-download to device if completed on server but not yet saved locally
-          if (!exists && _localDownloadStatus[taskId] == null) {
+          final isRemoteTask = task['url'] != null && task['url'].toString().isNotEmpty;
+          if (!exists && isRemoteTask && _localDownloadStatus[taskId] == null) {
             _downloadToDevice(task);
           } else if (exists && !thumbExists && task['thumbnail'] != null && task['thumbnail'].toString().isNotEmpty) {
             _downloadThumbnailOnly(taskId, task['thumbnail'].toString());
@@ -150,26 +225,37 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
   }
 
   Future<void> _saveTasksToLocalCache() async {
-    if (_tasks.isNotEmpty) {
-      try {
-        final jsonStr = json.encode(_tasks);
-        await _prefs?.setString('cached_tasks', jsonStr);
-      } catch (_) {}
-    }
+    try {
+      final jsonStr = json.encode(_tasks);
+      await _prefs?.setString('cached_tasks', jsonStr);
+      await LocalMediaStore().saveTasks(_tasks);
+    } catch (_) {}
   }
 
   Future<void> _loadTasksFromLocalCache() async {
+    List<dynamic> localTasks = [];
     final jsonStr = _prefs?.getString('cached_tasks');
     if (jsonStr != null && jsonStr.isNotEmpty) {
       try {
         final decoded = json.decode(jsonStr);
-        if (decoded is List && mounted) {
-          setState(() {
-            _tasks = decoded;
-          });
-          _checkLocalFiles();
+        if (decoded is List) {
+          localTasks = decoded;
         }
       } catch (_) {}
+    }
+
+    List<dynamic> fileTasks = [];
+    try {
+      fileTasks = await LocalMediaStore().loadTasks();
+    } catch (_) {}
+
+    final merged = LocalMediaStore().mergeTasks(localTasks, fileTasks);
+    
+    if (mounted) {
+      setState(() {
+        _tasks = merged;
+      });
+      _checkLocalFiles();
     }
   }
 
@@ -265,23 +351,8 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
 
   Future<void> _initPreferences() async {
     _prefs = await SharedPreferences.getInstance();
+    final pubPath = await LocalMediaStore().getPublicPath();
     final docDir = await getApplicationDocumentsDirectory();
-    
-    String pubPath;
-    if (Platform.isAndroid) {
-      final dir = Directory('/storage/emulated/0/Download/dungen');
-      try {
-        if (!dir.existsSync()) {
-          dir.createSync(recursive: true);
-        }
-        pubPath = dir.path;
-      } catch (e) {
-        debugPrint('Error creating public download directory: $e');
-        pubPath = '${docDir.path}/dungen';
-      }
-    } else {
-      pubPath = '${docDir.path}/dungen';
-    }
 
     try {
       Directory('$pubPath/downloads/video').createSync(recursive: true);
@@ -294,15 +365,6 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
         _localDocsDirPath = docDir.path;
         _publicDownloadDirPath = pubPath;
         _favoriteIds = _prefs?.getStringList('favorite_ids') ?? [];
-        final renameJson = _prefs?.getString('renamed_titles') ?? '{}';
-        try {
-          final Map<String, dynamic> decoded = Map<String, dynamic>.from(
-            Uri.splitQueryString(renameJson.replaceAll(RegExp(r'[{}" ]'), '').replaceAll(',', '&'))
-          );
-          _renamedTitles = decoded.map((k, v) => MapEntry(k, Uri.decodeComponent(v)));
-        } catch (_) {
-          _renamedTitles = {};
-        }
       });
       await _loadTasksFromLocalCache();
     }
@@ -312,22 +374,74 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
     await _prefs?.setStringList('favorite_ids', _favoriteIds);
   }
 
-  Future<void> _saveRenamedTitles() async {
-    // Encode renamed titles map as simplified query string format to avoid third party dependencies
-    final List<String> pairs = [];
-    _renamedTitles.forEach((k, v) {
-      pairs.add('$k=${Uri.encodeComponent(v)}');
+
+
+  List<dynamic> _mergeTasks(List<dynamic> cached, List<dynamic> server) {
+    final Map<String, Map<String, dynamic>> merged = {};
+    final deletedIds = LocalMediaStore().deletedTaskIds;
+    
+    // 1. Load cached tasks
+    for (var task in cached) {
+      if (task is Map<String, dynamic>) {
+        final id = (task['task_id'] ?? task['id'] ?? '').toString();
+        if (id.isNotEmpty && !deletedIds.contains(id)) {
+          merged[id] = Map<String, dynamic>.from(task);
+        }
+      }
+    }
+    
+    // 2. Override with server tasks
+    for (var task in server) {
+      if (task is Map<String, dynamic>) {
+        final id = (task['task_id'] ?? task['id'] ?? '').toString();
+        if (id.isNotEmpty && !deletedIds.contains(id)) {
+          if (merged.containsKey(id)) {
+            merged[id]!.addAll(task);
+          } else {
+            merged[id] = Map<String, dynamic>.from(task);
+          }
+        }
+      }
+    }
+    
+    final list = merged.values.toList();
+    list.sort((a, b) {
+      final aTime = a['timestamp'] as num? ?? 0;
+      final bTime = b['timestamp'] as num? ?? 0;
+      return bTime.compareTo(aTime);
     });
-    await _prefs?.setString('renamed_titles', '{${pairs.join(',')}}');
+    
+    return list;
+  }
+
+  Future<List<dynamic>> _getFreshCachedTasks() async {
+    List<dynamic> localTasks = [];
+    final jsonStr = _prefs?.getString('cached_tasks');
+    if (jsonStr != null && jsonStr.isNotEmpty) {
+      try {
+        final decoded = json.decode(jsonStr);
+        if (decoded is List) {
+          localTasks = decoded;
+        }
+      } catch (_) {}
+    }
+
+    List<dynamic> fileTasks = [];
+    try {
+      fileTasks = await LocalMediaStore().loadTasks();
+    } catch (_) {}
+
+    return _mergeTasks(localTasks, fileTasks);
   }
 
   void _startTasksStream() {
     _tasksSubscription?.cancel();
     _tasksSubscription = _api.streamTasks().listen(
-      (data) {
+      (data) async {
+        final cached = await _getFreshCachedTasks();
         if (mounted) {
           setState(() {
-            _tasks = data;
+            _tasks = _mergeTasks(cached, data);
           });
           _saveTasksToLocalCache();
           _checkLocalFiles();
@@ -343,9 +457,10 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
   Future<void> _pollTasks() async {
     try {
       final data = await _api.getAllTasks();
+      final cached = await _getFreshCachedTasks();
       if (mounted) {
         setState(() {
-          _tasks = data;
+          _tasks = _mergeTasks(cached, data);
         });
         _saveTasksToLocalCache();
         _checkLocalFiles();
@@ -377,119 +492,7 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
     _saveFavorites();
   }
 
-  void _renameTask(String taskId, String currentTitle, [Map<String, dynamic>? task]) {
-    final controller = TextEditingController(text: _renamedTitles[taskId] ?? currentTitle);
-    showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFF0D0D18),
-          shape: RoundedRectangleBorder(
-            side: const BorderSide(color: Color(0xFF00E5FF), width: 1.5),
-            borderRadius: BorderRadius.circular(16),
-          ),
-          title: Text(
-            'RENAME MEDIA GATE',
-            style: GoogleFonts.outfit(fontWeight: FontWeight.bold, color: const Color(0xFF00E5FF)),
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'ENTER NEW GATE ALIAS',
-                style: GoogleFonts.outfit(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.grey),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: controller,
-                style: GoogleFonts.outfit(color: Colors.white),
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: const Color(0xFF05050A),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: const BorderSide(color: Color(0xFF161626)),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: const BorderSide(color: Color(0xFF00E5FF), width: 2),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('CANCEL', style: TextStyle(color: Colors.grey)),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: Colors.black),
-              onPressed: () async {
-                final newTitle = controller.text.trim();
-                if (newTitle.isNotEmpty) {
-                  setState(() {
-                    _renamedTitles[taskId] = newTitle;
-                  });
-                  _saveRenamedTitles();
-                  
-                  // Also rename the physical file on device storage
-                  if (task != null) {
-                    _renameLocalFile(taskId, task, newTitle);
-                  }
-                  
-                  _showSystemMessage('GATE RENAME APPLIED');
-                }
-                if (mounted) Navigator.pop(context);
-              },
-              child: const Text('APPLY'),
-            ),
-          ],
-        );
-      },
-    );
-  }
 
-  /// Renames the local physical file on device storage to match the new display title.
-  Future<void> _renameLocalFile(String taskId, Map<String, dynamic> task, String newTitle) async {
-    try {
-      final filePath = task['file_path']?.toString() ?? '';
-      final type = task['type']?.toString() ?? 'video';
-
-      if (filePath.isEmpty) return;
-
-      final oldFileName = filePath.split('/').last.split('\\').last;
-      if (oldFileName.isEmpty) return;
-
-      // Extract the original file extension (e.g. .mp4, .mp3)
-      final dotIdx = oldFileName.lastIndexOf('.');
-      final extension = dotIdx != -1 ? oldFileName.substring(dotIdx) : '';
-
-      // Build safe new filename: strip any illegal characters
-      final safeTitle = newTitle.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
-      if (safeTitle.isEmpty) return;
-
-      final newFileName = '$safeTitle$extension';
-      if (newFileName == oldFileName) return; // Nothing to do
-
-      final oldPath = await _getLocalPath(type, oldFileName);
-      final oldFile = File(oldPath);
-      if (!oldFile.existsSync()) return; // File not downloaded locally, nothing to rename
-
-      // Build new path in same directory
-      final directory = oldFile.parent.path;
-      final newPath = '$directory/$newFileName';
-
-      // Rename file
-      await oldFile.rename(newPath);
-
-      debugPrint('Renamed local file: $oldPath → $newPath');
-    } catch (e) {
-      debugPrint('Error renaming local file: $e');
-      // Non-critical: fail silently (display name is still updated in-app)
-    }
-  }
 
 
 
@@ -538,10 +541,13 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
 
   Future<void> _deleteTask(String taskId) async {
     try {
-      final task = _tasks.firstWhere(
-        (t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId,
-        orElse: () => null,
-      );
+      Map<String, dynamic>? task;
+      for (var t in _tasks) {
+        if ((t['task_id'] ?? t['id'] ?? '').toString() == taskId) {
+          task = t as Map<String, dynamic>?;
+          break;
+        }
+      }
 
       if (task != null) {
         final filePath = task['file_path']?.toString() ?? '';
@@ -575,14 +581,18 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
 
       await _api.deleteTask(taskId);
       
+      LocalMediaStore().deletedTaskIds.add(taskId);
+      
       if (mounted) {
         setState(() {
+          _tasks.removeWhere((t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId);
           _localExists.remove(taskId);
           _localThumbExists.remove(taskId);
           _localDownloadStatus.remove(taskId);
           _localDownloadProgress.remove(taskId);
         });
       }
+      await _saveTasksToLocalCache();
 
       _showSystemMessage('SHADOW CLEANSING: Core deleted successfully.');
       _pollTasks();
@@ -710,6 +720,30 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
                           ],
                         ),
                       ),
+                      // Reload Button
+                      GestureDetector(
+                        onTap: () {
+                          _pollTasks();
+                          _showSystemMessage('RELOADING CORES...');
+                        },
+                        child: Container(
+                          width: 44,
+                          height: 44,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(color: const Color(0xFF00E5FF).withOpacity(0.5), width: 1.5),
+                            color: const Color(0xFF05050A),
+                            boxShadow: [
+                              BoxShadow(
+                                color: const Color(0xFF00E5FF).withOpacity(0.2),
+                                blurRadius: 8,
+                                spreadRadius: 1,
+                              ),
+                            ],
+                          ),
+                          child: const Icon(Icons.refresh_rounded, color: Color(0xFF00E5FF), size: 20),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -811,7 +845,7 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
     final type = task['type']?.toString() ?? 'video';
     
     final isFavorite = _favoriteIds.contains(taskId);
-    final displayTitle = _renamedTitles[taskId] ?? task['title'] ?? 'Extracted File';
+    final displayTitle = task['title'] ?? 'Extracted File';
 
     Color themeColor = type == 'video' ? const Color(0xFF00E5FF) : const Color(0xFF8B3CFF);
     
@@ -897,14 +931,16 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
                           ),
                         ),
                         const SizedBox(height: 4),
-                        Row(
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             Container(
                               width: 6,
                               height: 6,
                               decoration: BoxDecoration(shape: BoxShape.circle, color: statusColor),
                             ),
-                            const SizedBox(width: 6),
                             Text(
                               status.toUpperCase(),
                               style: GoogleFonts.outfit(
@@ -914,17 +950,13 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
                                 letterSpacing: 0.5,
                               ),
                             ),
-                            if (task['speed'] != null && status == 'downloading') ...[
-                              const SizedBox(width: 12),
+                            if (task['speed'] != null && status == 'downloading')
                               Text(
                                 task['speed']?.toString() ?? '',
                                 style: GoogleFonts.outfit(fontSize: 9, color: Colors.grey),
                               ),
-                            ],
-                            if (status == 'completed') ...[
-                              const SizedBox(width: 12),
+                            if (status == 'completed')
                               _buildLocalDownloadBadge(taskId, task),
-                            ],
                           ],
                         ),
                       ],
@@ -968,7 +1000,7 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
 
               const Divider(color: Color(0xFF161626), height: 20),
 
-              // Action Row: Favorite, Rename, Delete
+              // Action Row: Favorite, Delete
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
@@ -982,18 +1014,7 @@ class _MediaVaultScreenState extends State<MediaVaultScreen> with SingleTickerPr
                     onPressed: () => _toggleFavorite(taskId),
                     tooltip: 'Favorite',
                   ),
-                  // Rename Button
-                  IconButton(
-                    icon: const Icon(Icons.edit_outlined, color: Colors.grey, size: 18),
-                    onPressed: () {
-                      final taskObj = _tasks.firstWhere(
-                        (t) => (t['task_id'] ?? t['id'] ?? '').toString() == taskId,
-                        orElse: () => null,
-                      );
-                      _renameTask(taskId, task['title'] ?? '', taskObj);
-                    },
-                    tooltip: 'Rename',
-                  ),
+
                   // Delete Button
                   IconButton(
                     icon: const Icon(Icons.delete_outline_rounded, color: Colors.redAccent, size: 18),
